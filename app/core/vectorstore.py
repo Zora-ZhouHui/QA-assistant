@@ -172,7 +172,7 @@ class VectorStore:
 
         结构统一为 {id, text, source, collection}：
           - docs：id = "doc_id:chunk_index"，text = 切片正文
-          - faq ：id = faq_id，text = 题面（稀疏侧只索引 question，
+          - faq ：id = faq_id，text = 完整问答（稀疏侧只索引 question，
                   与稠密侧"只向量化 question"的口径保持一致）
         """
         items: List[Dict[str, Any]] = []
@@ -201,7 +201,9 @@ class VectorStore:
                     items.append(
                         {
                             "id": meta.get("faq_id", ""),
-                            "text": meta.get("question", ""),
+                            "text": doc,
+                            "question": meta.get("question", ""),
+                            "faq_id": meta.get("faq_id", ""),
                             "source": meta.get("source_url", ""),
                             "collection": "faq",
                         }

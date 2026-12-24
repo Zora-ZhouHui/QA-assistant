@@ -8,9 +8,9 @@
 build() 返回 False、hybrid 自动退化为纯稠密（记日志），符合项目的降级哲学。
 """
 import logging
-from typing import Dict, List, Optional
+from typing import List, Optional
 
-from app.services.retrieval.base import Candidate, candidate_id
+from app.services.retrieval.base import Candidate
 
 logger = logging.getLogger("app.retrieval")
 
@@ -19,7 +19,8 @@ def _tokenize(text: str) -> List[str]:
     """jieba 分词 + 小写化，作为 BM25 的词项。jieba 不可用时报错由调用方兜住。"""
     import jieba
 
-    return [t.strip() for t in jieba.lcut((text or "").lower()) if t.strip()]
+    # 句末标点无法提供主题证据；否则未知术语也能靠问号命中整批 FAQ。
+    return [t.strip() for t in jieba.lcut((text or "").lower()) if any(c.isalnum() for c in t)]
 
 
 class BM25Index:
@@ -46,7 +47,7 @@ class BM25Index:
         try:
             from rank_bm25 import BM25Okapi
 
-            corpus = [_tokenize(it.get("text", "")) for it in self._items]
+            corpus = [_tokenize(it.get("question") or it.get("text", "")) for it in self._items]
             self._bm25 = BM25Okapi(corpus) if corpus else None
         except Exception as e:  # 依赖缺失 / 分词失败
             self._bm25 = None
@@ -66,6 +67,8 @@ class BM25Index:
         order = sorted(range(len(scores)), key=lambda i: scores[i], reverse=True)
         out: List[Candidate] = []
         for i in order:
+            if scores[i] <= 0:
+                break
             item = self._items[i]
             if collections and item.get("collection") not in collections:
                 continue

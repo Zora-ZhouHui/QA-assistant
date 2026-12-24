@@ -184,4 +184,5 @@ def sync_faq() -> Dict[str, int]:
         "skipped": skipped,
         "removed": removed,
         "failed": failed,
+        "failed_sources": len(failed_sources) + int(not results),
     }

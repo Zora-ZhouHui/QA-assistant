@@ -40,6 +40,7 @@ from pydantic import BaseModel, Field
 from app.agent import get_agent_service
 from app.config import settings
 from app.core.usage import compute_cost
+from app.core.llm import MissingAPIKey
 from app.services.memory import get_memory_service
 from app.services.vision import SCENES, get_vision_parser
 
@@ -57,6 +58,20 @@ class ChatRequest(BaseModel):
     images: List[str] = Field(default_factory=list)
     # 截图场景 key（console_error / layout_misalign / design_compare）；带图请求必填
     scene: str = Field(default="")
+
+
+def _model_error(exc: Exception, stage: str) -> dict:
+    """仅返回安全的分类信息，避免把上游响应中的部分凭据传给客户端。"""
+    code, message = {
+        401: ("authentication_failed", "模型服务拒绝了密钥，请检查密钥与服务地域"),
+        403: ("access_denied", "访问被拒绝，请检查网络策略和模型权限"),
+        429: ("rate_limited", "请求受限，请检查调用频率和额度"),
+    }.get(getattr(exc, "status_code", None), ("model_error", "请检查模型配置及服务连通性"))
+    if isinstance(exc, MissingAPIKey):
+        code, message = "missing_api_key", "当前服务未读取到 LLM_API_KEY，请在运行环境配置后重启服务"
+    elif stage == "图片解析" and not settings.vision_model:
+        code, message = "missing_vision_model", "需要配置 VISION_MODEL"
+    return {"type": "error", "code": code, "message": f"{stage}失败：{message}"}
 
 
 def _sse(event: dict) -> str:
@@ -123,14 +138,8 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                 async for chunk in parser.stream_parse(images, scene, note=question):
                     parts.append(chunk)
                     yield _sse({"type": "vision_token", "content": chunk})
-            except RuntimeError as e:
-                yield _sse({"type": "error", "message": str(e)})
-                return
-            except ValueError as e:
-                yield _sse({"type": "error", "message": str(e)})
-                return
             except Exception as e:
-                yield _sse({"type": "error", "message": f"图片解析失败: {e}"})
+                yield _sse(_model_error(e, "图片解析"))
                 return
 
             analysis = "".join(parts).strip()
@@ -185,11 +194,14 @@ async def chat(req: ChatRequest) -> StreamingResponse:
             try:
                 async for event in agent.run_stream(
                     rag_question, memory, req.web_search_enabled,
-                    session_id=req.session_id,
+                    session_id=req.session_id, user_instruction=question, top_k=req.top_k,
                 ):
                     if event["type"] == "token":
                         full_answer.append(event["content"])
                         yield _sse({"type": "token", "content": event["content"]})
+                    elif event["type"] in {"policy", "guard", "evidence", "result_check",
+                                          "sources", "web_sources"}:
+                        yield emit(event)
                     elif event["type"] == "llm_start":
                         yield emit({"type": "llm_start", "call": event["call"]})
                     elif event["type"] == "kb_searching":
@@ -218,10 +230,11 @@ async def chat(req: ChatRequest) -> StreamingResponse:
                                 "type": "search_failed",
                                 "query": event["query"],
                                 "message": event["message"],
+                                "reason": event.get("reason"),
                             }
                         )
             except Exception as e:
-                yield _sse({"type": "error", "message": f"生成失败: {e}"})
+                yield _sse(_model_error(e, "生成"))
                 return
 
         # 本轮落库：用户消息 + 助手回答。截图问答时归档只存用户原文（可能为空，

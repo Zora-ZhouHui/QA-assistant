@@ -34,7 +34,7 @@ KB_SEARCH_SCHEMA = {
 }
 
 
-async def run_kb_search(arguments: str) -> Dict[str, Any]:
+async def run_kb_search(arguments: str, *, top_k: int | None = None) -> Dict[str, Any]:
     try:
         query = str(json.loads(arguments or "{}").get("query") or "").strip()
     except json.JSONDecodeError:
@@ -43,13 +43,9 @@ async def run_kb_search(arguments: str) -> Dict[str, Any]:
         return {"output": "错误：缺少有效的检索词 query。", "kb_results": []}
 
     try:
-        results = await get_rag_service().search(query, settings.top_k)
-    except Exception as e:
-        return {
-            "output": f"本地知识库检索失败：{e}。请基于你已有的知识回答用户，"
-            "并说明未能检索到本地资料。",
-            "kb_results": [],
-        }
+        results = await get_rag_service().search(query, top_k or settings.top_k)
+    except Exception:
+        return {"error": "unavailable", "output": "检索服务不可用，请说明限制。"}
 
     if not results:
         return {

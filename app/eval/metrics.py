@@ -93,7 +93,7 @@ def citation_precision(supported_cited: int, cited_total: int) -> float:
 
 
 def citation_recall(attributable_cited: int, attributable_total: int) -> float:
-    """Citation Recall = 需要事实支撑的陈述里真的给了引用的比例。"""
+    """Citation Recall = 需要事实支撑的陈述里获得有效引用支持的比例。"""
     return attributable_cited / attributable_total if attributable_total else 0.0
 
 

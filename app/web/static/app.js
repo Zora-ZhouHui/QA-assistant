@@ -264,7 +264,6 @@ let answerStep = null;     // 回答步骤 {el, start}
 let visionStep = null;     // 进行中的"图片解析"步骤 {el, start}（仅截图问答）
 let toolSeq = 0;           // 本轮工具调用序号（回答"第几次搜索"）
 let llmCalls = 0;          // 本轮模型调用总次数（决策 + 生成）
-let decisionCalls = 0;     // 其中"决策"次数（以调用工具告终的调用）
 let qaStart = 0;           // 本轮问答起始时间
 let liveStreaming = false; // 是否正在流式接收回答（轨迹回放需避让，避免与实时节点叠加）
 
@@ -285,7 +284,6 @@ function resetLog() {
   visionStep = null;
   llmStep = null;          // 清空进行中的"模型调用"步骤，避免跨轮残留
   llmCalls = 0;            // 计数器随新一轮归零，避免跨问题累计
-  decisionCalls = 0;
   toolSeq = 0;
   qaStart = 0;
 }
@@ -299,6 +297,27 @@ function appendStep(stateClass) {
   logListEl.appendChild(step);
   logListEl.scrollTop = logListEl.scrollHeight;
   return step;
+}
+
+function logAssessment(evt) {
+  const step = appendStep('info');
+  const detail = document.createElement('div');
+  detail.className = 'log-detail';
+  const labels = {sufficient:'充分', partial:'部分覆盖', insufficient:'不足', conflicting:'冲突',
+    clarify:'需澄清', no_progress:'无新增资料', unverified:'未做语义判定', check_failed:'判定失败'};
+  if (evt.type === 'policy') {
+    detail.textContent = `检索策略 · ${evt.kb === false ? '禁止查库' : evt.mode} · ${evt.web ? '允许联网' : '禁止联网'} · ${evt.required.join('、') || '自主决策'}`
+      + (evt.rewritten ? ' · 补全问题 ' + evt.rewritten : '');
+  } else if (evt.type === 'evidence') {
+    detail.textContent = `第 ${evt.round} 轮 · 新增 ${evt.added} · 累计资料 ${evt.count} · ${labels[evt.status] || evt.status} ${evt.missing}`;
+  } else if (evt.type === 'guard') {
+    detail.textContent = evt.tool + ' · ' + evt.message;
+  } else {
+    const check = evt.invalid.length ? '引用越界 ' + evt.invalid.join('、') :
+      evt.missing ? '未标注引用' : '未发现越界引用';
+    detail.textContent = `结束 · ${evt.stop} · 工具 ${evt.tools.length} 次 · 模型 ${evt.llm_calls} 次 · ${check}`;
+  }
+  step.appendChild(detail);
 }
 
 function logQuestion(question) {
@@ -371,7 +390,6 @@ function finalizeLlmStep(kind, basis) {
   el.classList.add('info');
   el.querySelector('.log-node').classList.remove('spin');
   if (kind === 'decision') {
-    decisionCalls += 1;
     el.querySelector('.log-action').textContent = `第 ${llmCalls} 次调用 · 决策：调用工具`;
   } else {
     el.innerHTML =
@@ -515,8 +533,7 @@ function logAnswerDone() {
   }
   if (qaStart) {
     const total = ((performance.now() - qaStart) / 1000).toFixed(1);
-    const genCalls = Math.max(0, llmCalls - decisionCalls);  // 生成次数 = 总调用 - 决策调用，避免写死 1 导致拆解自相矛盾
-    const summary = llmCalls ? `模型调用 ${llmCalls} 次（决策 ${decisionCalls} + 生成 ${genCalls}）` : '';
+    const summary = llmCalls ? `Agent 模型调用 ${llmCalls} 次（含证据检查）` : '';
     const step = appendStep('info');
     step.innerHTML = `<span class="log-node"></span><div class="log-meta">本轮总耗时 ${total}s${summary ? ' · ' + summary : ''}</div>`;
   }
@@ -693,6 +710,11 @@ function renderSourcesBlock(sources) {
       host.className = 'source-host';
       try { host.textContent = new URL(s.source).hostname; } catch (e) { host.textContent = ''; }
       card.appendChild(host);
+    } else if (s.rrf_score != null || (s.bm25_score != null && s.score == null)) {
+      const label = document.createElement('span');
+      label.className = 'source-score';
+      label.textContent = s.rrf_score != null ? 'RRF · 融合' : 'BM25 · 关键词';
+      head.append(label);
     } else {
       const score = document.createElement('span');
       score.className = 'source-score';
@@ -912,6 +934,8 @@ function renderTrace(events) {
         visionEl.querySelector('.log-action').textContent = '图片解析完成';
         visionEl = null;
       }
+    } else if (['policy', 'guard', 'evidence', 'result_check'].includes(evt.type)) {
+      logAssessment(evt);
     } else if (evt.type === 'llm_start') {
       if (modelEl) relabelModel(`第 ${modelCall} 次调用 · 生成回答`);
       modelCall = evt.call;
@@ -1091,6 +1115,9 @@ async function sendQuestion(scene) {
           // 解析结束：thinking 恢复为"思考中…"，进入 Agent 工具循环
           if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 思考中';
           logVisionDone(evt.cached);
+        } else if (['policy', 'guard', 'evidence', 'result_check'].includes(evt.type)) {
+          if (evt.type === 'result_check') llmCalls = evt.llm_calls;
+          logAssessment(evt);
         } else if (evt.type === 'llm_start') {
           // 上一次调用若无工具事件收尾，则它必然以生成告终（循环无工具调用即结束）
           finalizeLlmStep('generation', basisText());
