@@ -36,16 +36,18 @@ def doc_id_for(rel_path: str) -> str:
 
 
 def scan_knowledge_files() -> List[Path]:
-    """递归扫描 data/ 下所有受支持的知识文件（跳过 chroma 持久化目录）。"""
+    """递归扫描 data/ 下所有受支持的知识文件（排除运行时数据）。"""
     data_dir = settings.data_dir
     if not data_dir.exists():
         return []
+    # 会话摘要和图片解析缓存可能含用户私有信息，不能写入共享检索库。
+    runtime_dirs = {settings.chroma_dir, settings.sessions_dir, settings.vision_cache_dir,
+                    settings.faq_cache_dir, data_dir / "eval_runs"}
     files: List[Path] = []
     for path in sorted(data_dir.rglob("*")):
         if not path.is_file():
             continue
-        # chroma 目录里是向量库自己的落盘文件，不能当成知识文件
-        if settings.chroma_dir in path.parents:
+        if path == data_dir / "embedding_model.txt" or runtime_dirs.intersection(path.parents):
             continue
         if path.suffix.lower() in SUPPORTED_EXTENSIONS:
             files.append(path)

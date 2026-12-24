@@ -3,7 +3,7 @@
 对外唯一入口是 retrieve()，上层（rag.RAGService.search）只调它，
 kb_search 工具与 agent loop 完全不知道内部有几路召回、是否重排。
 
-为什么不用 RRF 直接改排序（实测结论，勿回退）：
+为什么默认不启用 RRF（rrf 模式仅用于对照）：
   本项目稠密向量已经很强（评测 L1 95% / L4 84%），而 RRF 会把"双路都命中"
   的候选额外加权。实测出现过一条"BM25 第 18 名 + 稠密第 11 名"的噪声候选
   被叠加分 0.0205 顶到稠密第 1 名（0.0164）之上，L4 反而从 84% 掉到 71%。
@@ -14,7 +14,7 @@ kb_search 工具与 agent loop 完全不知道内部有几路召回、是否重�
   - retrieval_mode=dense            → 只走稠密，退化为改造前的行为；
   - BM25 依赖缺失 / 构建失败         → 只用稠密；
   - 重排模型缺失 / 加载失败          → 记日志并跳过重排，回退到稠密序；
-  任何一步失败最差情况都等于旧实现，绝不比改造前更差。
+  显式 rrf 模式缺少稀疏索引时报告错误。
 """
 import logging
 from functools import lru_cache
@@ -34,6 +34,17 @@ logger = logging.getLogger("app.retrieval")
 def _dot(a: List[float], b: List[float]) -> float:
     """归一化向量的余弦相似度=点积（embedder 输出已 normalize）。"""
     return sum(x * y for x, y in zip(a, b))
+
+
+def reciprocal_rank_fusion(*rankings):
+    """只用名次合并，不把不同检索器的原始分数相加。"""
+    fused = {}
+    for ranking in rankings:
+        for rank, candidate in enumerate(ranking, 1):
+            key = candidate_id(candidate)
+            item = fused.setdefault(key, dict(candidate, rrf_score=0.0))
+            item["rrf_score"] += 1 / (60 + rank)
+    return sorted(fused.values(), key=lambda row: -row["rrf_score"])
 
 
 class HybridRetriever:
@@ -76,6 +87,11 @@ class HybridRetriever:
 
         # 稀疏只扩池：把稠密没召回、但词面精确命中的候选补进池子，
         # 让重排器有机会把它们提上来（不改动已有候选的稠密排序）
+        if mode == "rrf":
+            if not self.ensure_sparse():
+                raise RuntimeError("RRF 需要可用的 BM25 索引")
+            sparse = self._sparse.search(query, settings.retrieval_candidate_k, collections)
+            pool = reciprocal_rank_fusion(pool, sparse)
         if mode == "hybrid" and self.ensure_sparse():
             seen = {candidate_id(it) for it in pool}
             for item in self._sparse.search(
@@ -97,6 +113,8 @@ class HybridRetriever:
                 logger.warning("重排不可用，降级为稠密排序：%s", e)
 
         # 无重排：按稠密余弦序返回（等价改造前行为，不因加入稀疏而回归）
+        if mode == "rrf":
+            return pool[:top_k]
         pool.sort(key=lambda x: x.get("score", 0.0), reverse=True)
         return pool[:top_k]
 
@@ -126,7 +144,7 @@ def build_sparse_index() -> bool:
     只有 hybrid 模式才会用到稀疏扩池；dense 模式跳过构建，避免无谓的
     中文分词与建索引开销（重排关闭时稀疏对 top_k 结果无影响）。
     """
-    if (settings.retrieval_mode or "dense").strip().lower() != "hybrid":
+    if (settings.retrieval_mode or "dense").strip().lower() not in {"hybrid", "rrf"}:
         logger.info("检索模式非 hybrid，跳过 BM25 索引预热")
         return False
     return get_retriever().ensure_sparse()

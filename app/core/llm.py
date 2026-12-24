@@ -14,6 +14,10 @@ from typing import Any, AsyncGenerator, Dict, List, Optional
 from app.config import settings
 
 
+class MissingAPIKey(RuntimeError):
+    """当前进程没有可用的模型密钥。"""
+
+
 class LLMClient:
     def __init__(self) -> None:
         # 按 (base_url, api_key) 缓存多个 client，支持文本/视觉模型走不同厂商端点
@@ -23,7 +27,7 @@ class LLMClient:
         base_url = base_url or settings.llm_base_url
         api_key = api_key or settings.llm_api_key
         if not api_key:
-            raise RuntimeError(
+            raise MissingAPIKey(
                 "未配置 LLM_API_KEY：请复制 .env.example 为 .env 并填入你的密钥"
             )
         key = (base_url, api_key)

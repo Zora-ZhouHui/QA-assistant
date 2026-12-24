@@ -1,5 +1,7 @@
 # 评测模块（`app/eval/`）
 
+[新版运行指南与计分口径](../../docs/reliability.md) 包含 BM25、RRF、真实聊天接口评测和视觉字段匹配。下方历史实验结果沿用当时的评测口径，引用召回率修正后需重新计算。
+
 对 Agentic RAG 的三段链路——**检索 → 生成 → 引用**——做离线量化评测。评测是"用数据说话"的旁路工具：它消费业务模块（`faq_loader` / `embeddings` / `vectorstore`），但绝不反向耦合进运行链路，因此独立放在顶层 `app/eval/`，而不是塞进 `services/`。
 
 三层均已落地：检索层评分零 LLM 成本（评测集构造需一次 LLM 改写）；生成层与引用层走 LLM-as-a-Judge（RAGAS 式）。
@@ -165,7 +167,7 @@ python -m app.eval.run_generation --n 20   # 每道要多次 LLM 调用，默认
 引用层回答「每一处 `[资料N]` 都对得上吗」。读上面生成的 `data/eval_generation.json`，逐句判定：
 
 - **Citation Precision**：`带引用的陈述里真的被所引资料支撑的比例`——引用标得对不对；
-- **Citation Recall**：`需要事实支撑的陈述里真的给了引用的比例`——该引用的有没有漏标。
+- **Citation Recall**：`需要事实支撑的陈述中引用编号有效且所引资料支持结论的比例`——该引用的有没有漏标。
 
 ```bash
 python -m app.eval.run_citation   # 需要在 run_generation 之后

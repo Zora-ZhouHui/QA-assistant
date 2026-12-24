@@ -76,6 +76,9 @@ class RAGService:
         # 检索管线（稠密 + 稀疏融合 + 重排）是 CPU 密集的同步操作，
         # 放到线程池避免阻塞事件循环。内部细节收口在 services/retrieval，
         # 本服务只负责"调用 + 线程池"这一层。
+        if settings.retrieval_mode == "bm25":
+            from app.services.retrieval.faq_bm25 import faq_index
+            return await run_in_threadpool(lambda: faq_index().search(question, top_k))
         retriever = get_retriever()
         return await run_in_threadpool(retriever.retrieve, question, top_k)
 

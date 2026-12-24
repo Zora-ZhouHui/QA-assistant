@@ -6,6 +6,7 @@
 
 模型缺失 / 加载失败 → 抛 RerankUnavailable，由 pipeline 捕获并降级（记日志，不阻断检索）。
 """
+import inspect
 import logging
 import math
 import os
@@ -37,7 +38,7 @@ class CrossEncoderReranker:
             except Exception as e:
                 raise RerankUnavailable(f"未安装 sentence-transformers：{e}")
             try:
-                self._model = CrossEncoder(self._model_name)
+                self._model = CrossEncoder(self._model_name, max_length=settings.rerank_max_length)
             except Exception as e:
                 raise RerankUnavailable(f"加载重排模型 {self._model_name} 失败：{e}")
         return self._model
@@ -50,7 +51,12 @@ class CrossEncoderReranker:
         model = self._ensure_model()
         pairs = [(query, c.get("text", "")) for c in candidates]
         try:
-            raw = model.predict(pairs)
+            from torch.nn import Identity
+
+            # 单标签模型默认做 sigmoid，显式请求 logits，避免展示分二次归一化。
+            params = inspect.signature(model.predict).parameters
+            key = "activation_fn" if "activation_fn" in params else "activation_fct"
+            raw = model.predict(pairs, batch_size=4, show_progress_bar=False, **{key: Identity()})
         except Exception as e:
             raise RerankUnavailable(f"重排推理失败：{e}")
 
@@ -58,7 +64,7 @@ class CrossEncoderReranker:
         for cand, s in zip(candidates, raw):
             try:
                 value = float(s)
-                prob = 1.0 / (1.0 + math.exp(-value))  # logit → 0~1 概率，供前端展示
+                prob = 1.0 / (1.0 + math.exp(-max(-700.0, value)))
             except Exception:
                 value, prob = 0.0, 0.0
             item: Dict[str, Any] = dict(cand)
