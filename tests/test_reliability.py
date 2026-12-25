@@ -108,10 +108,21 @@ class Checks(unittest.TestCase):
     def test_index_excludes_private_runtime_files(self):
         from app.services.indexer import scan_knowledge_files
 
-        with tempfile.TemporaryDirectory() as directory, patch.object(settings, "data_dir", Path(directory)):
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch.object(settings, "data_dir", Path(directory)),
+            patch.object(settings, "database_url", ""),
+        ):
             root = Path(directory)
-            for name in ("embedding_model.txt", "sessions/abc/summary.md", "vision_cache/abc.txt",
-                         "eval_runs/report.md", "chroma/log.txt", "faq_cache/item.md", "docs/guide.md"):
+            for name in (
+                "embedding_model.txt",
+                "sessions/abc/summary.md",
+                "vision_cache/abc.txt",
+                "eval_runs/report.md",
+                "chroma/log.txt",
+                "faq_cache/item.md",
+                "docs/guide.md",
+            ):
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text("test", encoding="utf8")
@@ -121,6 +132,7 @@ class Checks(unittest.TestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(settings, "data_dir", Path(directory)),
+            patch.object(settings, "database_url", ""),
             patch.object(settings, "retrieval_mode", "bm25"),
         ):
             with TestClient(app) as client:
@@ -171,7 +183,7 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         self.assertIn("timeout", [e.get("reason") for e in events])
 
     async def test_unavailable_without_explicit_policy(self):
-        kb = AsyncMock(return_value={"error":"unavailable"})
+        kb = AsyncMock(return_value={"error": "unavailable"})
         with patch.dict(TOOL_EXECUTORS, kb_search=kb):
             events = await self.stream("什么是 ReAct？", [call("kb_search", "ReAct")], "不可靠答案")
         self.assertEqual(events[-2]["stop"], "kb_unavailable")
@@ -242,11 +254,16 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(settings, "data_dir", Path(directory)),
+            patch.object(settings, "database_url", ""),
             patch.object(settings, "llm_api_key", ""),
+            patch.object(settings, "retrieval_mode", "bm25"),
         ):
-            async with httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app), base_url="http://test"
-            ) as client:
+            async with (
+                app.router.lifespan_context(app),
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=app), base_url="http://test"
+                ) as client,
+            ):
                 row = await evaluate(client, record, "你好")
                 self.assertEqual(row["error"], "missing_api_key")
 
@@ -264,6 +281,7 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         with (
             tempfile.TemporaryDirectory() as directory,
             patch.object(settings, "data_dir", Path(directory)),
+            patch.object(settings, "database_url", ""),
             patch.object(settings, "retrieval_mode", "bm25"),
             patch.object(settings, "evidence_check", False),
         ):

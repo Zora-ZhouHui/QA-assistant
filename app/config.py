@@ -1,14 +1,34 @@
 """全局配置：从环境变量 / .env 文件读取，所有可调参数集中在这里。"""
+
 import json
 from pathlib import Path
 from typing import Dict, Literal
 
+from pydantic import Field, PositiveInt
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 
 class Settings(BaseSettings):
+    faq_batch_size: PositiveInt = 64
+    database_url: str = ""
+    mysql_public_key: str = ""
+    rerank_candidates: PositiveInt = 8
+    rerank_conditional: bool = True
+    rerank_min_score: float = 0.80
+    rerank_min_gap: float = 0.08
+    run_model_calls: PositiveInt = 12
+    run_output_tokens: int = Field(0, ge=0)
+    run_cost_cny: float = Field(0, ge=0, allow_inf_nan=False)
+    max_runs: PositiveInt = 16
+    llm_limit: PositiveInt = 8
+    vision_limit: PositiveInt = 3
+    search_limit: PositiveInt = 5
+    retrieval_limit: PositiveInt = 4
+    rerank_limit: PositiveInt = 1
+    resource_wait_seconds: PositiveInt = 5
+    run_timeout_seconds: PositiveInt = 180
     model_config = SettingsConfigDict(
         env_file=PROJECT_ROOT / ".env",
         env_file_encoding="utf-8",
@@ -52,14 +72,16 @@ class Settings(BaseSettings):
     hf_endpoint: str = "https://hf-mirror.com"
 
     # RAG 参数
-    chunk_size: int = 512       # 每个文本块的最大字符数
-    chunk_overlap: int = 64     # 相邻块之间的重叠字符数
-    top_k: int = 4              # 每次检索返回的文本块数量
+    chunk_size: int = 512  # 每个文本块的最大字符数
+    chunk_overlap: int = 64  # 相邻块之间的重叠字符数
+    top_k: int = 4  # 每次检索返回的文本块数量
 
-    # 检索管线：dense=纯向量单路（默认，评测证明的最强路径）；hybrid=稠密 + BM25
+    # 检索管线：dense=纯向量单路（默认）；hybrid=稠密 + BM25
     # 稀疏扩池（稀疏不改排序、只为给重排器更多候选）。见 app/services/retrieval/。
     # 注：重排关闭时 hybrid 与 dense 对 top_k 结果等价，故默认走 dense 避免无谓开销。
-    retrieval_mode: Literal["dense", "hybrid", "bm25", "rrf"] = "dense"    # dense | hybrid | bm25 (仅 FAQ)
+    retrieval_mode: Literal["dense", "hybrid", "bm25", "rrf"] = (
+        "dense"  # dense | hybrid | bm25 (仅 FAQ)
+    )
     agent_policy: bool = True
     query_rewrite: bool = True
     evidence_check: bool = True
@@ -67,24 +89,23 @@ class Settings(BaseSettings):
     tool_timeout_seconds: float = 20
     retrieval_candidate_k: int = 20  # 每路召回候选数（融合后的候选池大小）
 
-    # 重排（Cross-Encoder）：对"全部候选池"做精排，代价是额外延迟。
-    # 模型缺失/加载失败时自动降级为不重排（记日志），回退稠密序，不阻断检索。
-    # 默认关闭：评测显示 bge-reranker-base 让 L4 Recall@1 从 84% 掉到 80.5%（负收益），
-    # 更强的 v2-m3 在本机 CPU 上评测不可接受；重排作为可开关能力保留（见 README 评测段）。
+    # 在线重排先判断置信度并限制候选数量，模型不可用时保留初排。
     rerank_enabled: bool = False
     rerank_max_length: int | None = None  # 可限制查询和候选的合计 token 数
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
 
     # 联网搜索（Tavily）：与 LLM 配置完全独立，换搜索引擎只改 SEARCH_PROVIDER
     search_provider: str = "tavily"
-    tavily_api_key: str = ""            # 可选：不填不影响启动，触发联网时才报错降级
-    search_max_results: int = 5         # 每次搜索返回的网页数
-    search_depth: str = "advanced"      # basic=1 credit/次；advanced=2 credits，正文更全，可减少二次搜索
-    search_country: str = "china"       # 地域限定（Tavily country 参数），留空则不限
-    search_timeout: float = 15.0        # 搜索请求超时（秒）
-    search_max_rounds: int = 3          # 单次问答最多几轮工具调用（最后安全网，硬上限）
-    max_consecutive_empty: int = 2      # 连续几次检索为空/失败即熔断，提前收回工具
-    web_search_default: bool = True     # 前端联网开关的默认值
+    tavily_api_key: str = ""  # 可选：不填不影响启动，触发联网时才报错降级
+    search_max_results: int = 5  # 每次搜索返回的网页数
+    search_depth: str = (
+        "advanced"  # basic=1 credit/次；advanced=2 credits，正文更全，可减少二次搜索
+    )
+    search_country: str = "china"  # 地域限定（Tavily country 参数），留空则不限
+    search_timeout: float = 15.0  # 搜索请求超时（秒）
+    search_max_rounds: int = 3  # 单次问答最多几轮工具调用（最后安全网，硬上限）
+    max_consecutive_empty: int = 2  # 连续几次检索为空/失败即熔断，提前收回工具
+    web_search_default: bool = True  # 前端联网开关的默认值
 
     # 会话记忆压缩阈值（token 粗估，见 app/services/memory.py）
     # 超过 window 触发压缩，压到 target 以下为止；target < window 保证每轮压缩确实减负

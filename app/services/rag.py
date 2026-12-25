@@ -8,13 +8,13 @@
 
 本模块只负责入库与检索；提示词与消息组装在 app/agent/prompts.py。
 """
+
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List
 
-from starlette.concurrency import run_in_threadpool
-
 from app.config import settings
+from app.core.capacity import retrieve_cpu
 from app.core.embeddings import get_embedder
 from app.core.vectorstore import get_vector_store
 from app.services.document_loader import load_text
@@ -78,9 +78,10 @@ class RAGService:
         # 本服务只负责"调用 + 线程池"这一层。
         if settings.retrieval_mode == "bm25":
             from app.services.retrieval.faq_bm25 import faq_index
-            return await run_in_threadpool(lambda: faq_index().search(question, top_k))
+
+            return await retrieve_cpu(lambda: faq_index().search(question, top_k))
         retriever = get_retriever()
-        return await run_in_threadpool(retriever.retrieve, question, top_k)
+        return await retrieve_cpu(retriever.retrieve, question, top_k)
 
 
 @lru_cache

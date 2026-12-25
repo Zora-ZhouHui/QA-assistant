@@ -8,6 +8,7 @@
   faq  —— 一问一答的 Q&A 对（每条一片，metadata 带 faq_id/question/answer）
 两表都用 cosine 相似度，分数可比，因此 query_all 可直接跨表合并排序。
 """
+
 from functools import lru_cache
 from typing import Any, Dict, List
 
@@ -72,8 +73,7 @@ class VectorStore:
             documents=chunks,
             embeddings=embeddings,
             metadatas=[
-                {"doc_id": doc_id, "source": source, "chunk_index": i}
-                for i in range(len(chunks))
+                {"doc_id": doc_id, "source": source, "chunk_index": i} for i in range(len(chunks))
             ],
         )
 
@@ -123,6 +123,28 @@ class VectorStore:
                 }
             ],
         )
+
+    def upsert_faq_batch(self, records, vectors):
+        self._get_collection(self.FAQ_COLLECTION).upsert(
+            ids=[r.faq_id for r in records],
+            documents=[f"问：{r.question}\n答：{r.answer}" for r in records],
+            embeddings=vectors,
+            metadatas=[
+                {
+                    k: getattr(r, k)
+                    for k in ("faq_id", "question", "answer", "source_url", "section")
+                }
+                for r in records
+            ],
+        )
+
+    def faq_ids(self):
+        return set(self._get_collection(self.FAQ_COLLECTION).get(include=[])["ids"])
+
+    def stored_embeddings(self, collection, ids):
+        name = self.FAQ_COLLECTION if collection == "faq" else self.DOCS_COLLECTION
+        rows = self._get_collection(name).get(ids=ids, include=["embeddings"])
+        return dict(zip(rows["ids"], rows["embeddings"]))
 
     def count_faq(self) -> int:
         """返回 faq collection 中的题目总数。"""

@@ -21,6 +21,7 @@ top_n 个非自身题目，它们就是"最像但不应命中"的干扰项。评
 L1/L2 改写需要 LLM_API_KEY；负例挖掘需要本地 embedding 模型。
 产出 JSON 数组，每条 {faq_id, source, question, level, query, gold_ids, negatives}。
 """
+
 import argparse
 import asyncio
 import json
@@ -59,9 +60,7 @@ _HARD_PARAPHRASE_PROMPT = (
 )
 
 
-async def _rewrite_one(
-    client, question: str, system_prompt: str, sem: asyncio.Semaphore
-) -> str:
+async def _rewrite_one(client, question: str, system_prompt: str, sem: asyncio.Semaphore) -> str:
     async with sem:
         out = ""
         async for token in client.stream_chat(
@@ -78,9 +77,7 @@ async def _rewrite_all(
     client, questions: List[str], system_prompt: str, concurrency: int
 ) -> List[str]:
     sem = asyncio.Semaphore(concurrency)
-    return await asyncio.gather(
-        *[_rewrite_one(client, q, system_prompt, sem) for q in questions]
-    )
+    return await asyncio.gather(*[_rewrite_one(client, q, system_prompt, sem) for q in questions])
 
 
 def _build_neighbor_index(records: List[FaqRecord]) -> Tuple[List[str], List[List[float]]]:
@@ -111,9 +108,7 @@ def _top_negatives(
         return []
     qv = get_embedder().embed_query(query)
     scored = [
-        (faq_id, cosine_similarity(qv, vec))
-        for faq_id, vec in zip(ids, vecs)
-        if faq_id != gold_id
+        (faq_id, cosine_similarity(qv, vec)) for faq_id, vec in zip(ids, vecs) if faq_id != gold_id
     ]
     scored.sort(key=lambda t: t[1], reverse=True)
     return [faq_id for faq_id, _ in scored[:top_n]]
@@ -148,15 +143,14 @@ def main() -> None:
         f"对 {len(questions)} 道题生成 L1 同义 / L2 口语化 / L4 激进改写"
         f"（concurrency={args.concurrency}）…"
     )
-    paraphrases = asyncio.run(
-        _rewrite_all(client, questions, _PARAPHRASE_PROMPT, args.concurrency)
-    )
-    colloquials = asyncio.run(
-        _rewrite_all(client, questions, _COLLOQUIAL_PROMPT, args.concurrency)
-    )
-    hard_paraphrases = asyncio.run(
-        _rewrite_all(client, questions, _HARD_PARAPHRASE_PROMPT, args.concurrency)
-    )
+
+    async def rewrites():
+        return [
+            await _rewrite_all(client, questions, prompt, args.concurrency)
+            for prompt in (_PARAPHRASE_PROMPT, _COLLOQUIAL_PROMPT, _HARD_PARAPHRASE_PROMPT)
+        ]
+
+    paraphrases, colloquials, hard_paraphrases = asyncio.run(rewrites())
 
     # 负例挖掘基于全量 FAQ，而非抽样子集（干扰项应从整个题库里找）
     all_records = load_all_faqs()
@@ -179,9 +173,7 @@ def main() -> None:
         samples.append({**base, "level": "L4", "query": hard, "negatives": hard_negs})
 
     args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_text(
-        json.dumps(samples, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    args.out.write_text(json.dumps(samples, ensure_ascii=False, indent=2), encoding="utf-8")
     # 打印样例便于人工核对改写质量与负例合理性
     print(f"已写入 {args.out}（{len(samples)} 条，每题 L1/L2/L3/L4 各 1 条），样例：")
     for s in samples[:3]:

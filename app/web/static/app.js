@@ -542,10 +542,15 @@ function logAnswerDone() {
 
 // 本轮 token 用量与成本（done 事件携带）：token 为账单口径精确值；
 // 后端未配单价时 cost 为 null，只显示 token 数
-function logUsage(usage, cost) {
+function logUsage(usage, cost, budget) {
   if (!usage || !usage.total_tokens) return;
   let text = `本轮消耗 ${usage.total_tokens} tokens（入 ${usage.prompt_tokens} / 出 ${usage.completion_tokens}）`;
   if (typeof cost === 'number') text += ` · 约 ¥${cost.toFixed(4)}`;
+  if (budget) {
+    text += ` · 模型请求 ${budget.calls}/${budget.max_calls}`;
+    if (budget.max_output_tokens) text += ` · 输出 ${budget.output_tokens}/${budget.max_output_tokens}`;
+    if (budget.threshold_cny) text += ` · 费用阈值 ¥${budget.threshold_cny}`;
+  }
   const step = appendStep('info');
   step.innerHTML = `<span class="log-node"></span><div class="log-meta">${text}</div>`;
   logListEl.scrollTop = logListEl.scrollHeight;
@@ -814,6 +819,7 @@ function renderSessionList(sessions) {
 }
 
 async function createSession() {
+  if (liveStreaming) return;
   const res = await fetch('/api/sessions', { method: 'POST' });
   const data = await res.json();
   currentSessionId = data.session_id;
@@ -828,6 +834,7 @@ async function createSession() {
 }
 
 async function deleteSession(id, title) {
+  if (liveStreaming) return;
   if (!confirm(`确定删除会话"${title}"吗？`)) return;
   await fetch(`/api/sessions/${id}`, { method: 'DELETE' });
   // 若删的是当前会话，切到列表第一个或新建
@@ -847,6 +854,7 @@ async function deleteSession(id, title) {
 }
 
 async function switchSession(id) {
+  if (liveStreaming) return;
   if (id === currentSessionId) return;
   currentSessionId = id;
   localStorage.setItem('session_id', currentSessionId);
@@ -1042,6 +1050,7 @@ function renderChatWelcome() {
 // ---------- 问答（SSE 流式） ----------
 // scene 为空 = 原有文字问答入口（行为不变）；scene 非空 = 截图问答（场景 key）
 async function sendQuestion(scene) {
+  if (liveStreaming) return;
   let question = inputEl.value.trim();
   const images = pendingImages.slice();
   if (!images.length && !question) return;
@@ -1077,115 +1086,144 @@ async function sendQuestion(scene) {
     ? `基于 ${currentSources.length} 条检索资料作答`
     : '未检索资料，基于模型自身知识作答';
 
+  const stop = document.getElementById('stopBtn');
   try {
-    const res = await fetch('/api/chat', {
+    const options = {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         question,
         session_id: currentSessionId,
+        request_id: genId(),
         web_search_enabled: webSearchCheck.checked,
         images: images,
         scene: scene || '',
       }),
-    });
-
-    const reader = res.body.getReader();
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const parts = buffer.split('\n\n');
-      buffer = parts.pop();
-      for (const part of parts) {
-        const line = part.split('\n').find(l => l.startsWith('data: '));
-        if (!line) continue;
-        const evt = JSON.parse(line.slice(6));
-
-        if (evt.type === 'vision_start') {
-          // 图片解析开始：模型侧 thinking 更新为"正在解析图片…"
-          if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 正在解析图片…';
-        } else if (evt.type === 'vision_token') {
-          // 解析文本是模型中间产物，不再展示到聊天气泡（右侧日志已有记录）
-        } else if (evt.type === 'vision_done') {
-          // 解析结束：thinking 恢复为"思考中…"，进入 Agent 工具循环
-          if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 思考中';
-          logVisionDone(evt.cached);
-        } else if (['policy', 'guard', 'evidence', 'result_check'].includes(evt.type)) {
-          if (evt.type === 'result_check') llmCalls = evt.llm_calls;
-          logAssessment(evt);
-        } else if (evt.type === 'llm_start') {
-          // 上一次调用若无工具事件收尾，则它必然以生成告终（循环无工具调用即结束）
-          finalizeLlmStep('generation', basisText());
-          // 右侧日志：模型第 N 次调用开始（是决策还是生成，由后续事件定型）
-          logLlmStart(evt.call);
-        } else if (evt.type === 'kb_searching') {
-          // 该次模型调用以调用工具告终 → 定型为决策；右侧日志：本地知识库检索开始
-          finalizeLlmStep('decision');
-          logToolStart('kb', evt.query);
-        } else if (evt.type === 'sources') {
-          // 右侧日志：本地检索完成（结果数 + 耗时，可展开看每条标题）
-          logToolFinish(evt.documents, 'kb');
-          // KB 资料到达：追加进累计列表并整体重渲染资料面板（编号接续）
-          currentSources = currentSources.concat(evt.documents || []);
-          sourcesCount = currentSources.length;
-          if (sourcesBlock) sourcesBlock.remove();
-          sourcesBlock = showSources(body, currentSources, answerEl);
-        } else if (evt.type === 'searching') {
-          // 该次模型调用以调用工具告终 → 定型为决策；右侧日志：联网搜索开始
-          finalizeLlmStep('decision');
-          logToolStart('web', evt.query);
-        } else if (evt.type === 'vision_lookup') {
-          // 跨轮图片追问：Agent 决定重看本会话此前的截图
-          finalizeLlmStep('decision');
-          logToolStart('vision', evt.query);
-        } else if (evt.type === 'vision_lookup_done') {
-          logVisionLookupDone(evt.chars);
-        } else if (evt.type === 'web_sources') {
-          // 右侧日志：联网搜索完成
-          logToolFinish(evt.documents, 'web');
-          // 联网资料到达：追加进累计列表并整体重渲染资料面板（编号接续 KB 之后）
-          currentSources = currentSources.concat(evt.documents || []);
-          sourcesCount = currentSources.length;
-          if (sourcesBlock) sourcesBlock.remove();
-          sourcesBlock = showSources(body, currentSources, answerEl);
-        } else if (evt.type === 'search_failed') {
-          // 右侧日志：检索失败/无结果（红色标记，模型会自行声明降级）
-          logToolFail(evt.message);
-        } else if (evt.type === 'token') {
-          if (!gotToken) {
-            removeThinking();
-            gotToken = true;
-            // 无 llm_start 来源（如设计稿对比直答）：正文即最终答案，直接建"回答"节点。
-            // 有 llm_start 时，该次调用是决策还是生成要等结果事件，故此处不动模型节点。
-            if (!llmStep) logAnswerStart(basisText());
-          }
-          fullText += evt.content;
-          // 每个 token 后重渲染 Markdown + 引用角标（文本量小，性能无压力）
-          answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
-        } else if (evt.type === 'error') {
-          removeThinking();
-          logError(evt.message);
-          const errEl = document.createElement('div');
-          errEl.className = 'chat-error';
-          errEl.textContent = '[错误] ' + evt.message;
-          answerEl.appendChild(errEl);
-        } else if (evt.type === 'done') {
-          // 末次调用（生成）在 done 前没有后续事件可定型，这里收尾为"回答"节点
-          finalizeLlmStep('generation', basisText());
-          removeThinking();
-          logAnswerDone();
-          logUsage(evt.usage, evt.cost);
-          // 最终完整渲染一次，保证闭合状态正确
-          if (fullText) answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
-          // 回答结束，刷新会话列表（标题可能从"新会话"变为首条问题）
-          await loadSessions();
+    };
+    // Reuse the same request_id when the first response headers are lost.
+    const post = () => fetch('/api/chat', options);
+    const res = await post().catch(post);
+    if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
+    const run = res.headers.get('X-Run-ID');
+    stop.hidden = false;
+    stop.onclick = async () => {
+      try {
+        const result = await fetch('/api/runs/' + run + '/cancel', {method:'POST'});
+        if (!result.ok) throw new Error('任务已结束或无法停止');
+      } catch (e) { logError(e.message); }
+    };
+    let last = 0;
+    let terminal = false;
+    let response = res;
+    for (let attempt = 0; !terminal; attempt++) {
+      try {
+        if (attempt) {
+          await new Promise(resolve => setTimeout(resolve, 400 * attempt));
+          response = await fetch('/api/runs/' + run + '/events?after=' + last);
+          if (!response.ok) throw new Error('无法获取执行记录');
         }
-        messagesEl.scrollTop = messagesEl.scrollHeight;
+        const reader = response.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        while (true) {
+          const {done, value} = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, {stream:true});
+          const parts = buffer.split('\n\n');
+          buffer = parts.pop();
+          for (const part of parts) {
+            const line = part.split('\n').find(l => l.startsWith('data: '));
+            if (!line) continue;
+            const evt = JSON.parse(line.slice(6));
+            if (evt.seq <= last) continue;
+            last = evt.seq ?? last;
+            terminal = evt.type === 'done' || evt.type === 'error';
+
+              if (evt.type === 'vision_start') {
+                // 图片解析开始：模型侧 thinking 更新为"正在解析图片…"
+                if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 正在解析图片…';
+              } else if (evt.type === 'vision_token') {
+                // 解析文本是模型中间产物，不再展示到聊天气泡（右侧日志已有记录）
+              } else if (evt.type === 'vision_done') {
+                // 解析结束：thinking 恢复为"思考中…"，进入 Agent 工具循环
+                if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 思考中';
+                logVisionDone(evt.cached);
+              } else if (['policy', 'guard', 'evidence', 'result_check'].includes(evt.type)) {
+                if (evt.type === 'result_check') llmCalls = evt.llm_calls;
+                logAssessment(evt);
+              } else if (evt.type === 'llm_start') {
+                // 上一次调用若无工具事件收尾，则它必然以生成告终（循环无工具调用即结束）
+                finalizeLlmStep('generation', basisText());
+                // 右侧日志：模型第 N 次调用开始（是决策还是生成，由后续事件定型）
+                logLlmStart(evt.call);
+              } else if (evt.type === 'kb_searching') {
+                // 该次模型调用以调用工具告终 → 定型为决策；右侧日志：本地知识库检索开始
+                finalizeLlmStep('decision');
+                logToolStart('kb', evt.query);
+              } else if (evt.type === 'sources') {
+                // 右侧日志：本地检索完成（结果数 + 耗时，可展开看每条标题）
+                logToolFinish(evt.documents, 'kb');
+                // KB 资料到达：追加进累计列表并整体重渲染资料面板（编号接续）
+                currentSources = currentSources.concat(evt.documents || []);
+                sourcesCount = currentSources.length;
+                if (sourcesBlock) sourcesBlock.remove();
+                sourcesBlock = showSources(body, currentSources, answerEl);
+              } else if (evt.type === 'searching') {
+                // 该次模型调用以调用工具告终 → 定型为决策；右侧日志：联网搜索开始
+                finalizeLlmStep('decision');
+                logToolStart('web', evt.query);
+              } else if (evt.type === 'vision_lookup') {
+                // 跨轮图片追问：Agent 决定重看本会话此前的截图
+                finalizeLlmStep('decision');
+                logToolStart('vision', evt.query);
+              } else if (evt.type === 'vision_lookup_done') {
+                logVisionLookupDone(evt.chars);
+              } else if (evt.type === 'web_sources') {
+                // 右侧日志：联网搜索完成
+                logToolFinish(evt.documents, 'web');
+                // 联网资料到达：追加进累计列表并整体重渲染资料面板（编号接续 KB 之后）
+                currentSources = currentSources.concat(evt.documents || []);
+                sourcesCount = currentSources.length;
+                if (sourcesBlock) sourcesBlock.remove();
+                sourcesBlock = showSources(body, currentSources, answerEl);
+              } else if (evt.type === 'search_failed') {
+                // 右侧日志：检索失败/无结果（红色标记，模型会自行声明降级）
+                logToolFail(evt.message);
+              } else if (evt.type === 'token') {
+                if (!gotToken) {
+                  removeThinking();
+                  gotToken = true;
+                  // 无 llm_start 来源（如设计稿对比直答）：正文即最终答案，直接建"回答"节点。
+                  // 有 llm_start 时，该次调用是决策还是生成要等结果事件，故此处不动模型节点。
+                  if (!llmStep) logAnswerStart(basisText());
+                }
+                fullText += evt.content;
+                // 每个 token 后重渲染 Markdown + 引用角标（文本量小，性能无压力）
+                answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
+              } else if (evt.type === 'error') {
+                removeThinking();
+                logError(evt.message);
+                const errEl = document.createElement('div');
+                errEl.className = 'chat-error';
+                errEl.textContent = '[错误] ' + evt.message;
+                answerEl.appendChild(errEl);
+              } else if (evt.type === 'done') {
+                // 末次调用（生成）在 done 前没有后续事件可定型，这里收尾为"回答"节点
+                finalizeLlmStep('generation', basisText());
+                removeThinking();
+                logAnswerDone();
+                logUsage(evt.usage, evt.cost, evt.budget);
+                // 最终完整渲染一次，保证闭合状态正确
+                if (fullText) answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
+                // 回答结束，刷新会话列表（标题可能从"新会话"变为首条问题）
+                await loadSessions();
+              }
+              messagesEl.scrollTop = messagesEl.scrollHeight;
+          }
+        }
+        if (!terminal) throw new Error('连接中断，任务编号 ' + run);
+      } catch (err) {
+        if (terminal || attempt >= 3) throw err;
       }
     }
   } catch (e) {
@@ -1197,6 +1235,8 @@ async function sendQuestion(scene) {
     answerEl.appendChild(errEl);
   } finally {
     finalizeRunningSteps();  // 兜底：流结束（含中断）后不再有节点停留转圈态
+    stop.hidden = true;
+    stop.onclick = null;
     sendBtn.disabled = false;
     liveStreaming = false;
   }

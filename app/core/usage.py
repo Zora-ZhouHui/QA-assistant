@@ -7,6 +7,8 @@
   - 成本 = 输入 tokens × 输入单价 + 输出 tokens × 输出单价。
   - 单价缺失时返回 None：宁可不显示成本，也不显示捏造的价格。
 """
+
+import math
 from typing import Any, Dict, Optional
 
 from app.config import settings
@@ -15,11 +17,14 @@ from app.config import settings
 def compute_cost(model: str, usage: Dict[str, Any]) -> Optional[float]:
     """单次调用的成本（元）；模型未配单价时返回 None。"""
     price = settings.price_map.get(model)
-    if not price:
+    if not isinstance(price, dict):
         return None
     try:
-        input_cost = usage.get("prompt_tokens", 0) * float(price.get("input", 0))
-        output_cost = usage.get("completion_tokens", 0) * float(price.get("output", 0))
-    except (TypeError, ValueError):
+        rates = [float(price[k]) for k in ("input", "output")]
+        if not all(math.isfinite(r) and r >= 0 for r in rates):
+            return None
+        input_cost = usage.get("prompt_tokens", 0) * rates[0]
+        output_cost = usage.get("completion_tokens", 0) * rates[1]
+    except (TypeError, ValueError, KeyError, OverflowError):
         return None
     return (input_cost + output_cost) / 1_000_000

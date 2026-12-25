@@ -1,0 +1,802 @@
+[
+  {
+    "faq_id": "z2a-02-034",
+    "source": "zero2agent",
+    "question": "一个 Agent 如何同时连接多个 MCP Server，并保证用户与会话隔离？",
+    "query": "在构建智能体时，若需并发接入多个 MCP 服务端点，应采取何种架构策略来确保不同用户及其会话上下文之间的严格隔离？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-06-035",
+    "source": "zero2agent",
+    "question": "多人、多 Agent、跨设备协同与“群聊式多 Agent”有什么不同？",
+    "query": "请辨析“群聊式多 Agent”架构与涉及多人、多智能体及跨设备协作的场景之间存在哪些本质区别？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "ARC-004",
+    "source": "agent-interview",
+    "question": "如果让你从 0 到 1 设计一个面向千万用户的大模型应用平台，你会如何划分整体架构？（腾讯二面）",
+    "query": "面对千万级用户规模，若要构建一个大模型服务平台，你会如何规划其系统分层与模块边界？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-05-017",
+    "source": "zero2agent",
+    "question": "RAG 系统如何评测？有哪些评测维度和指标？评测数据集怎么构建？",
+    "query": "请阐述评估检索增强生成（RAG）架构效能的方法论，具体包括应关注哪些核心评价维度与量化指标，以及如何科学地构造用于测试的数据集？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-data_strategy-046",
+    "source": "agent-job-interview",
+    "question": "数据流水线（Data Pipeline）的设计与编排：Agent数据策略工作涉及复杂的多阶段数据流水线（采集→清洗→去重→标注→质检→入库→训练）。请设计一个可扩展、可监控、可容错的数据流水线架构，并论述关键设计决策。",
+    "query": "针对Agent数据策略中涵盖采集、清洗、去重、标注、质检、入库及训练的全链路处理需求，请构建一套具备高扩展性、全链路可观测性及故障自愈能力的数据流转体系，并深入剖析支撑该架构的核心设计权衡与决策依据。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-13-015",
+    "source": "zero2agent",
+    "question": "先做自我介绍，然后简单讲一下自己做过的 Agent 项目",
+    "query": "请结合个人经历做个简要介绍，并重点分享一个你主导或参与过的智能体（Agent）开发案例。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-behavior-020",
+    "source": "agent-job-interview",
+    "question": "技术热情的来源：你的技术热情来源于什么？这种热情如何支撑你度过技术工作中的低谷期？请举一个具体的例子。",
+    "query": "请分享一个你凭借对技术的热爱克服职业倦怠或瓶颈期的真实案例，并阐述这种内在驱动力是如何帮助你走出低谷的。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-09-063",
+    "source": "zero2agent",
+    "question": "基于关键词的命令行代码搜索与基于 Embedding/RAG 的代码搜索，各有什么优缺点？",
+    "query": "请对比分析传统关键字匹配与基于向量嵌入及检索增强生成（RAG）技术在代码检索场景下的各自利弊。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-behavior-014",
+    "source": "agent-job-interview",
+    "question": "技术债务的处理：请描述一次你主动处理技术债务的经历。这笔债务是如何积累的？你如何判断\"现在是清偿的时机\"？具体怎么做的？",
+    "query": "分享一个你主导重构或优化遗留代码的实战案例。当时系统存在哪些历史包袱？你是基于什么指标或信号认定必须立即介入治理，而非继续搁置？请详述你的决策逻辑及最终落地执行的具体步骤。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-006",
+    "source": "agent-job-interview",
+    "question": "用户需求洞察的深度方法：Agent产品面临一个独特挑战——用户往往\"不知道自己需要什么\"，或者无法准确表达复杂需求。作为PM，你有哪些方法可以深入洞察用户对Agent的真实需求？请以\"Research Agent\"为例说明。",
+    "query": "针对Agent类产品中用户常出现的“需求模糊”或“表达障碍”现象，产品经理应如何挖掘其潜在的真实意图？请结合“Research Agent”这一具体场景，阐述你采用的深度需求洞察策略。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "ENG-007",
+    "source": "agent-interview",
+    "question": "代码上下文检索系统应该怎么设计？如何结合向量检索、关键词检索、AST分析和调用链分析？（DeepSeek一面）",
+    "query": "请阐述构建代码语义搜索平台的架构思路，重点说明怎样将基于嵌入的向量匹配、传统倒排索引、抽象语法树解析以及函数调用关系追踪这四种技术有机融合，以实现高精度的检索效果？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-12-012",
+    "source": "zero2agent",
+    "question": "什么时候接入 MCP 是合理设计，什么时候属于过度设计？",
+    "query": "如何界定引入 MCP 的适用边界，即在哪些场景下它是必要的架构选择，而在哪些情况下则构成了不必要的复杂性？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-01-007",
+    "source": "zero2agent",
+    "question": "如果模型特别擅长生成，但不擅长严格遵守流程，你会怎么把它放进一个强约束工作流里？",
+    "query": "面对一个生成能力卓越但指令遵循较弱的模型，如何将其整合进对步骤规范性要求极高的业务链路中？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "TRANS-005",
+    "source": "agent-interview",
+    "question": "Attention复杂度很高，如果上下文特别长，会怎么优化？（百度Agent）",
+    "query": "面对超长序列输入时，标准自注意力机制的计算开销会呈二次方增长，请问有哪些主流策略能有效降低这一复杂度并提升推理效率？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-02-025",
+    "source": "zero2agent",
+    "question": "多 Skill 串行/嵌套时，依赖冲突、参数不兼容怎么做容错？有无编排优先级调度？",
+    "query": "在涉及多个技能单元的顺序执行或层级调用场景中，应如何设计容错机制以应对依赖项冲突及参数格式不匹配的问题？此外，系统是否支持基于优先级的任务编排与调度策略？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-01-031",
+    "source": "zero2agent",
+    "question": "DAG 与含循环图在 Agent 编排中的区别和适用场景",
+    "query": "在构建智能体工作流时，如何根据任务特性选择使用有向无环图还是允许存在回路的图结构？请对比二者在逻辑控制上的差异及各自的最佳实践场景。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-05-010",
+    "source": "zero2agent",
+    "question": "RAG 系统（如 oncall 机器人）的回答准确率怎么计算？用知识问答对比还是文档相似度？",
+    "query": "在评估类似 oncall 机器人这类 RAG 应用的回答质量时，应当采用基于标准答案的语义比对方法，还是依赖检索文档与问题之间的相似度指标来衡量准确率？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-03-010",
+    "source": "zero2agent",
+    "question": "资源紧张怎么处理？资源紧张时候的用户排队机制怎么实现？",
+    "query": "当系统面临资源瓶颈时，应采取哪些应对策略？请具体阐述如何设计并落地一套用户排队机制以缓解此类压力。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-09-060",
+    "source": "zero2agent",
+    "question": "混合检索到底在哪个环节比单独用效果好？",
+    "query": "相较于单一检索策略，混合检索机制主要在哪些具体阶段或维度上展现出更优越的性能？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-10-028",
+    "source": "zero2agent",
+    "question": "GRPO 的 Loss 函数、Advantages 计算与信用分配机制",
+    "query": "请详细阐述 GRPO 算法中损失函数的具体形式、优势值（Advantages）的推导过程，以及其背后的信用分配原理。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "CTX-002",
+    "source": "agent-interview",
+    "question": "长短期记忆是怎么设计的？短期记忆和长期记忆分别保存什么？（DeepSeek二面）",
+    "query": "请阐述LSTM单元的内部架构原理，并说明其细胞状态与隐藏状态在信息存储上各自承担了什么角色？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-09-001",
+    "source": "zero2agent",
+    "question": "多维度的查询改写是什么？改写遇到需要用户补充信息时怎么设计？",
+    "query": "请阐述多维度查询改写的核心概念，并说明当系统检测到用户意图模糊、需要进一步澄清时，应如何设计交互机制以引导用户补充必要信息？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-088",
+    "source": "agent-job-interview",
+    "question": "LLM对齐中的在线RL与离线RL方法对比：大模型对齐训练可以从在线RL（Online RL，如PPO）和离线RL（Offline RL，如DPO、SLiC、IPO）两个范式进行。请系统对比这两种范式在以下维度的差异：(1) 数据流与探索机制——在线方法如何通过与环境的交互生成新数据，离线方法如何利用静态数据集；(2) 样本效率——为什么离线方法通常具有更高的样本效率但可能受限于数据分布；(3) 外推与泛化——在线方法的外推风险 vs 离线方法的外推误差（extrapolation error）。请结合LLM场景的特殊性（高维离散动作空间、确定性转移）分析哪种范式在什么条件下更优。",
+    "query": "在大语言模型的对齐阶段，基于在线交互的强化学习（例如PPO）与基于静态数据的离线优化算法（例如DPO、SLiC及IPO）代表了两种截然不同的技术路线。请深入剖析这两者在以下核心层面的本质区别：首先，从数据生成逻辑来看，在线范式如何通过实时环境反馈构建动态数据流，而离线范式又是如何挖掘既定数据集的价值；其次，就样本利用率而言，为何离线方法往往能实现更高效的训练，却又难以摆脱对初始数据分布的依赖；再次，针对泛化能力，在线策略面临的外推不确定性风险与离线策略中典型的分布外误差（extrapolation error）有何不同？最后，考虑到LLM具备动作空间极高维且离散、状态转移确定等独特属性，请论证在何种具体约束或场景下，某一种范式会展现出比另一种更显著的优势。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-030",
+    "source": "agent-job-interview",
+    "question": "在Agent产品迭代中，你会如何建立数据驱动的产品决策框架？请说明数据收集、分析、决策和执行的全流程，并给出一个具体案例。",
+    "query": "请结合一个实际场景，阐述在智能体（Agent）产品的演进过程中，如何构建一套基于数据的决策闭环。你需要详细说明从指标埋点与数据采集、多维分析洞察、策略制定到最终落地验证的完整链路，并辅以具体实例加以佐证。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-system-054",
+    "source": "agent-job-interview",
+    "question": "微服务架构中的服务注册、发现与负载均衡：请设计微服务架构中的服务注册与发现机制。要求涵盖：① 服务注册模式：客户端发现（Eureka+Ribbon）vs服务端发现（K8s Service+DNS/Kong/AWS ALB）的架构差异；② 注册中心选型对比：Consul（Gossip+Raft）、Eureka（AP设计）、Etcd（CP设计）、Nacos（AP/CP双模）；③ 服务健康检查机制：主动探测（心跳/HTTP探针）vs被动检测（连接失败统计）；④ 负载均衡策略：轮询、加权轮询、最小连接数、一致性哈希（服务实例上下线时的抖动问题）；⑤ 服务网格（Service Mesh）如何改变服务发现模型（Sidecar代理拦截流量）。请分析注册中心脑裂时的数据一致性问题。",
+    "query": "在构建微服务体系时，如何规划服务注册发现及流量分发方案？请深入剖析客户端自主发现（如结合Eureka与Ribbon）与服务端集中式发现（如依托K8s Service、DNS或AWS ALB）在架构层面的本质区别。同时，请对比评估主流注册中间件的特性，包括基于Gossip和Raft协议的Consul、遵循AP原则的Eureka、坚持CP强一致性的Etcd以及支持双模切换的Nacos。此外，需阐述主动式健康探查（心跳、HTTP探针）与被动式故障剔除（连接错误统计）的差异，并解析轮询、加权、最小连接数及一致性哈希等负载均衡算法的原理，特别要说明一致性哈希在节点动态扩缩容时如何缓解数据倾斜或抖动。最后，请探讨Service Mesh通过Sidecar代理拦截流量对传统服务发现模式的重构影响，并分析当注册中心发生网络分区（脑裂）时，系统应如何应对数据一致性挑战。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-060",
+    "source": "agent-job-interview",
+    "question": "如何利用AI辅助代码审查流程？请设计一个系统，能够自动审查PR中的代码变更，检测潜在问题（安全漏洞、性能问题、风格违规），并生成审查意见。",
+    "query": "请构思一套自动化方案，用于在拉取请求（PR）阶段集成人工智能技术以优化代码审核环节。该方案需具备自动分析代码差异的能力，精准识别包括安全隐患、性能瓶颈及编码规范偏离在内的各类缺陷，并最终输出结构化的评审建议。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-09-020",
+    "source": "zero2agent",
+    "question": "如果 RAG 返回了看似可信但实际过时的信息，你会怎么降低 Agent 被误导的概率？",
+    "query": "面对检索增强生成（RAG）系统中出现的“事实正确但时效滞后”的幻觉风险，应采取哪些策略来确保智能体能够识别并规避此类陈旧数据，从而提升决策的准确性？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-05-039",
+    "source": "zero2agent",
+    "question": "Multi-Agent 出现 Badcase 时，如何定位责任 Agent，并判断是否需要 SFT？",
+    "query": "在多智能体协作链路中遭遇异常输出时，应采取何种策略精准锁定引发问题的具体节点？同时，请阐述评估该故障是否适合通过监督微调（SFT）来修复的判断依据。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-17-032",
+    "source": "zero2agent",
+    "question": "GPU 调度和普通 CPU 调度有什么不同？",
+    "query": "相较于传统的处理器任务分配，图形处理单元在资源调度机制上有哪些本质区别？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-040",
+    "source": "agent-job-interview",
+    "question": "大型Agent项目的推进策略：假设你是DeepSeek Agent产品的负责人，需要在未来6个月内推动一个大型Agent项目从0到1上线。请设计你的整体推进策略，包括阶段划分、里程碑设定、风险管理和成功标准。",
+    "query": "若由你主导一款复杂Agent应用从概念验证到正式发布的半年期落地工作，请阐述你的执行蓝图。具体需涵盖如何拆解实施周期、定义关键节点、预判并应对潜在危机，以及确立衡量项目成败的核心指标。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-08-028",
+    "source": "zero2agent",
+    "question": "为什么一个很短的 Skill 也可能有效？如何验证效果来自哪里？",
+    "query": "即便提示词极其精简，为何仍能产生显著作用？应采用何种方法来归因并确认其实际生效的具体环节？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-065",
+    "source": "agent-job-interview",
+    "question": "可观测性体系设计：为Agent全栈系统设计一套完整的可观测性体系（日志、指标、追踪），覆盖从用户点击到LLM响应的完整链路。需要特别关注LLM特有的指标（Token消耗、Latency、Hallucination Rate）。",
+    "query": "请针对基于大语言模型的智能体应用，构建一套贯穿用户交互至模型输出全生命周期的监控架构。该方案需整合日志记录、性能度量及分布式追踪三大支柱，并重点阐述如何量化和监测LLM独有的关键维度，例如Token使用量、响应延迟以及幻觉发生率。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-11-006",
+    "source": "zero2agent",
+    "question": "工程级 Code Agent 处理项目上下文、生成代码时有哪些核心挑战？",
+    "query": "在构建面向生产环境的代码智能体时，针对大规模项目上下文的解析与代码自动生成环节，主要面临哪些关键技术瓶颈？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-013",
+    "source": "agent-job-interview",
+    "question": "MCP与Agent系统的错误处理策略：当MCP Server返回错误或Tool执行失败时，Agent系统应该如何决策？请设计一个错误分类和处理策略矩阵，包含重试、降级、人工介入等策略。",
+    "query": "在构建基于MCP的智能体架构时，若遭遇服务端异常或工具调用失效，应如何制定响应机制？请构建一套涵盖错误类型识别与处置方案的决策框架，具体说明在何种场景下分别适用自动重试、功能降级或转由人工处理。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-08-009",
+    "source": "zero2agent",
+    "question": "Harness Engineering 是什么？它如何演进的？",
+    "query": "请阐述线束工程的核心定义，并梳理其发展历程与演变脉络。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-16-001",
+    "source": "zero2agent",
+    "question": "为什么需要 Checkpoint，恢复时从哪里继续？",
+    "query": "引入检查点机制的核心动因是什么？当系统发生故障进行恢复时，执行状态会从哪个位置重新接续？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-system-048",
+    "source": "agent-job-interview",
+    "question": "分布式系统的CAP理论与工程实践权衡：请深入解释CAP理论及其在分布式系统工程实践中的权衡。要求涵盖：① CAP三个属性的精确定义（Consistency线性一致性、Availability高可用、Partition Tolerance网络分区容错）；② 为什么分布式系统必须在P的前提下在C和A之间做选择；③ PACELC理论对CAP的扩展；④ 实际系统的CAP选择：MySQL（CA偏向）、MongoDB（CP）、Cassandra（AP）、ZooKeeper（CP）、Etcd（CP）；⑤ 工程中的折中策略：BASE理论（基本可用、软状态、最终一致性）、Raft共识协议如何在网络分区时选择一致性。请举例说明一个电商系统在订单和库存场景中的CAP权衡。",
+    "query": "在分布式架构设计中，如何理解并应用CAP定理及其衍生理论？请详细阐述一致性（C）、可用性（A）和分区容错性（P）的具体内涵，并论证为何在网络分区不可避免的情况下，系统必须在C与A之间进行取舍。此外，请介绍PACELC模型对传统CAP理论的补充，并结合MySQL、MongoDB、Cassandra、ZooKeeper及Etcd等主流中间件的特性，分析它们各自的CAP倾向。最后，请基于BASE理论和Raft共识机制，以电商平台的下单扣减库存为例，具体说明在实际业务场景中是如何进行CAP权衡与折中的。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-108",
+    "source": "agent-job-interview",
+    "question": "Multi-Agent系统的协作模式、通信协议与涌现行为：Multi-Agent系统通过多个 specialized agent 协作解决复杂问题。请深入分析：(1) 协作架构模式——横向协作（peer-to-peer，如AutoGen的群聊模式）与纵向协作（hierarchical，如主管-工人模式）的优劣，以及混合架构的设计原则；(2) 通信协议——Agent间如何交换信息（自然语言消息、结构化JSON、共享黑板blackboard），分析不同协议的带宽效率、歧义性和可解析性；(3) 涌现行为（Emergent Behavior）——多Agent交互中可能出现的不可预测行为（如角色固定化、循环争论、级联错误），以及如何通过显式角色轮换、共识机制和人类监督来缓解。",
+    "query": "在多智能体协同解决复杂任务的背景下，请从以下三个维度进行深度剖析：首先，对比对等式（如AutoGen群聊）与层级式（如主管-员工）协作框架的利弊，并阐述构建混合拓扑的核心准则；其次，评估自然语言、结构化数据（JSON）及共享黑板等不同通信载体的性能表现，重点考量其传输效率、语义模糊度及机器解析难度；最后，针对多智能体交互中产生的非预期现象（例如角色僵化、死循环辩论或错误连锁反应），探讨如何利用动态角色分配、共识算法以及人工介入等手段进行有效抑制。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-11-015",
+    "source": "zero2agent",
+    "question": "什么是 AST，代码测试中如何使用？",
+    "query": "请阐述抽象语法树的概念，并说明在代码测试场景下如何对其加以应用？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-07-026",
+    "source": "zero2agent",
+    "question": "数据量和 QPS 增大后，Agent 架构怎么改进？需要什么硬件？RT 要求高时怎么部署？",
+    "query": "面对业务流量与数据规模的双重增长，应如何优化 Agent 的系统架构并配置相应的硬件资源？此外，在对响应延迟有严格限制的场景下，应采取何种部署策略？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-107",
+    "source": "agent-job-interview",
+    "question": "高并发LLM请求的系统架构：队列、限流与负载均衡：Agent平台在生产环境中面临高并发LLM请求（峰值10K QPS），而LLM推理服务的吞吐量受GPU显存和算力严格限制。请设计一套高并发架构：①请求队列与优先级调度（实时对话 vs 批量任务、付费用户 vs 免费用户）；②多级限流策略（Token级、请求级、用户级、模型级）；③LLM推理集群的负载均衡（考虑请求长度差异和KV Cache亲和性）；④优雅降级与弹性伸缩（模型降级、异步化、GPU集群HPA）。",
+    "query": "面对Agent平台在生产环境下高达10K QPS的LLM请求峰值，且受限于GPU显存与算力的物理瓶颈，请构建一套高可用架构方案。该方案需具体阐述：如何设计包含实时/批量及付费/免费维度的优先级队列调度机制；如何实施涵盖Token、请求、用户及模型层面的多层次限流；如何在负载均衡中兼顾输入长度差异与KV Cache亲和性以优化推理集群效率；以及如何通过模型降级、异步处理和GPU集群HPA实现系统的优雅降级与弹性伸缩。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-09-018",
+    "source": "zero2agent",
+    "question": "如果检索结果很多但质量参差不齐，你会把控制点放在召回、重排，还是 Agent 规划层？",
+    "query": "面对检索返回内容数量庞大但良莠不齐的场景，你认为应当优先在召回阶段、重排序阶段，还是 Agent 的规划层面进行干预和优化？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-01-028",
+    "source": "zero2agent",
+    "question": "如何保障自然语言任务描述能精准转化为稳定、可靠的执行路径？",
+    "query": "在将自然语言指令映射为可执行工作流的过程中，有哪些策略能确保转换结果的准确性与鲁棒性？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-15-004",
+    "source": "zero2agent",
+    "question": "你的项目中体现了哪些 Harness Engineering 的思想？",
+    "query": "请结合具体案例，谈谈你是如何在实际开发中落地 Harness Engineering 理念的？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-system-038",
+    "source": "agent-job-interview",
+    "question": "CUDA编程基础与GPU并行模型：请解释NVIDIA GPU的硬件架构（SM/SP/Warp/线程层次）和CUDA编程模型（Kernel/Grid/Block/Thread）。对比CPU串行、OpenMP多线程和CUDA在矩阵乘法上的性能差异。讲解内存层次（Global/Shared/Constant/Texture/寄存器）和关键优化技术（合并访存、共享内存bank conflict避免、循环展开）。",
+    "query": "请剖析NVIDIA GPU的底层硬件构造（涵盖SM、SP、Warp及线程层级）及其对应的CUDA软件抽象模型（包括Kernel、Grid、Block与Thread）。在此基础上，对比分析在矩阵乘法场景下，传统CPU串行执行、OpenMP多线程并行以及CUDA加速三者的性能表现差异。此外，请详细阐述GPU的存储体系（涉及全局、共享、常量、纹理内存及寄存器），并说明如何通过合并访问、规避共享内存Bank冲突以及循环展开等手段来实现关键的性能优化。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-113",
+    "source": "agent-job-interview",
+    "question": "深度Transformer中的梯度流稳定性：消失、爆炸与注意力塌陷：Transformer虽然通过残差连接缓解了传统RNN的梯度消失问题，但仍面临独特的梯度稳定性挑战。请分析：(1) 残差连接（Residual Connection）和Pre-Norm/Post-Norm架构在梯度流中的作用——为什么Pre-LayerNorm（LayerNorm在子层之前）比Post-LayerNorm更适合深层模型，从梯度传播路径上推导两者的差异；(2) 注意力塌陷（Attention Collapse）——当深层Transformer的注意力权重趋近于均匀分布（所有token等权重）或delta分布（只关注某个token）时，梯度如何通过注意力层传播，以及为什么这会导致训练早期的不稳定；(3) 初始化策略（如Xavier、Kaiming、Fixup、T-Fixup）对深层Transformer梯度尺度的影响，分析T-Fixup如何通过移除残差连接的LN来保持梯度幅值稳定。",
+    "query": "在构建极深Transformer架构时，梯度传播的稳健性至关重要。请深入探讨以下三个维度的机制与影响：首先，对比Pre-LN与Post-LN两种归一化位置对反向传播路径的具体影响，并从数学推导角度解释为何Pre-LN能更有效地支撑深层网络的训练；其次，剖析“注意力塌陷”现象（即注意力分布退化为均匀或单点集中）如何扭曲梯度流经Attention模块的方式，进而引发训练初期的震荡或不稳定；最后，评估不同初始化方案（涵盖经典Xavier/Kaiming及专为Transformer设计的Fixup/T-Fixup）对维持梯度量级平衡的作用，特别要阐明T-Fixup通过剔除残差分支中的LayerNorm来达成梯度稳定的内在逻辑。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-12-003",
+    "source": "zero2agent",
+    "question": "如何验证 AI 方案确实提升了业务指标，而不是带来了副作用？",
+    "query": "在落地人工智能项目时，应采取何种评估机制来确证其对核心业务数据的正向贡献，并有效排除潜在的负面连锁反应？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-system-008",
+    "source": "agent-job-interview",
+    "question": "Python元类与描述符协议：请解释Python元类(Metaclass)和描述符(Descriptor)的工作机制，说明它们在ORM框架（如Django ORM/SQLAlchemy）中的应用。实现一个简化版的类型校验描述符和一个单例元类，并分析其执行时机。",
+    "query": "在构建类似 Django 或 SQLAlchemy 的 ORM 系统时，元类与描述符协议扮演着关键角色。请深入剖析这两者的底层运作原理及其在框架中的具体应用场景。此外，请动手编写代码：一个是用于实现类型检查功能的描述符，另一个是确保类唯一实例的单例元类，并详细阐述这两段代码在程序运行过程中的触发阶段与时机。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-008",
+    "source": "agent-job-interview",
+    "question": "OpenClaw/Manus类通用Agent的竞品研判：OpenClaw、Manus等\"通用AI Agent\"产品引发了行业热议，它们声称可以自主完成从订机票到写代码的各类任务。请分析这类产品的产品逻辑、技术局限性，以及DeepSeek应如何看待和应对这一赛道。",
+    "query": "面对OpenClaw、Manus等宣称能全权处理从差旅预订到程序开发等复杂任务的通用AI Agent，请剖析其底层运作机制与当前技术瓶颈，并阐述DeepSeek在该领域的战略定位及应对策略。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-041",
+    "source": "agent-job-interview",
+    "question": "Agent的自主性谱系与人在回路（Human-in-the-Loop）：Agent的自主性可以从\"完全受控\"到\"完全自主\"形成一个连续谱系。请讨论这个谱系上的各个层次（Tool User、Assistant、Semi-autonomous Agent、Autonomous Agent），以及对应的人在回路（Human-in-the-Loop）设计。分析在高风险场景（如医疗、金融、法律）中如何平衡自主性与安全性。",
+    "query": "请阐述智能体从“工具使用者”到“完全自主智能体”的四级演进路径，并说明每一阶段中人类介入（Human-in-the-Loop）的具体形态。在此基础上，针对医疗、金融及法律等高风险领域，探讨应如何权衡智能体的自动化程度与系统安全性。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "GOV-004",
+    "source": "agent-interview",
+    "question": "如何减少RAG幻觉问题？（千问一面）",
+    "query": "在构建检索增强生成系统时，有哪些策略能有效抑制模型产生与检索内容不符的虚假信息？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-08-005",
+    "source": "zero2agent",
+    "question": "为什么已经有了 MCP，Anthropic 还要做 Skill？Skill 里面有没有工具？",
+    "query": "既然 MCP 已经存在，Anthropic 推出 Skill 的初衷是什么？此外，Skill 架构中是否集成了工具组件？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-03-011",
+    "source": "zero2agent",
+    "question": "工具调用的安全控制是怎么实现的？如何限制模型调用敏感接口？",
+    "query": "在集成外部工具时，应采取哪些机制来保障执行安全，并具体说明如何对模型访问高风险或敏感接口的行为进行有效管控？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-007",
+    "source": "agent-job-interview",
+    "question": "MCP中的错误隔离与故障恢复：在多Server架构中，单个MCP Server的故障不应影响其他Server或整个Agent系统的运行。请设计一套错误隔离和故障恢复机制，涵盖进程级、连接级和请求级三个层面。",
+    "query": "针对多实例部署的MCP环境，如何构建一套容错体系以确保单点故障不会波及整体Agent服务或其他节点？请具体阐述你在进程存活、网络连接以及单次请求处理这三个维度上分别采取了哪些隔离与自愈策略。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-system-004",
+    "source": "agent-job-interview",
+    "question": "Python并发编程：Asyncio事件循环与协程调度：请深入解释`asyncio`的事件循环机制，协程(`coroutine`)与任务(`Task`)的区别，`async`/`await`的底层实现。比较`asyncio`、`多线程`、`多进程`在不同场景下的选型策略，并解释如何处理`asyncio`中的死锁和饥饿问题。",
+    "query": "请剖析 Python `asyncio` 的核心运作原理，重点阐述事件循环如何驱动协程执行，并厘清原生协程对象与 `Task` 封装之间的本质差异及 `async/await` 语法的底层转换逻辑。在此基础上，对比分析异步 I/O、多线程及多进程模型各自的适用边界与选型依据，同时说明在异步环境中识别并解决死锁或任务饥饿现象的有效手段。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-05-047",
+    "source": "zero2agent",
+    "question": "哪些业务场景不适合引入 Agent？",
+    "query": "在什么情况下，采用智能体（Agent）方案反而是不明智的选择？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-01-047",
+    "source": "zero2agent",
+    "question": "什么时候需要自研或改造方案，而不是直接采用开源实现？",
+    "query": "在哪些场景下，企业应当放弃直接复用开源项目，转而选择自主开发或对现有方案进行深度定制？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-17-005",
+    "source": "zero2agent",
+    "question": "FlashAttention 为什么更快？Online Softmax、Tiling、重计算和不同版本分别解决什么瓶颈？",
+    "query": "请剖析 FlashAttention 实现加速的核心机制，并具体说明 Online Softmax、分块处理（Tiling）、重计算策略以及各迭代版本各自针对的是哪些性能瓶颈？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-system-042",
+    "source": "agent-job-interview",
+    "question": "Python生成器与迭代器的底层机制：请详细解释Python中迭代器（Iterator）和生成器（Generator）的底层实现机制。要求涵盖：① 迭代器协议（__iter__和__next__）；② 生成器函数与普通函数的区别（yield关键字的状态保存）；③ 生成器表达式与列表推导式的内存差异；④ send()、throw()、close()方法的作用；⑤ 生成器在惰性求值、大数据流处理中的优势。请结合代码说明生成器的执行流程（包括暂停点和恢复点）。",
+    "query": "请深入剖析Python中迭代器与生成器的内部运作原理。你的回答需要包含以下核心要素：首先，阐述实现迭代器协议所必需的两个魔术方法及其职责；其次，对比常规函数，说明yield语句如何使生成器具备状态保持能力；再次，从内存占用角度分析生成器表达式相较于列表推导式的优势；此外，解释send、throw及close这三个方法在控制生成器生命周期时的具体功能；最后，结合具体的代码片段演示生成器在执行过程中的挂起与唤醒机制，并论述其在处理大规模数据流及实现惰性计算时的性能益处。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-03-015",
+    "source": "zero2agent",
+    "question": "支付等高敏感操作场景下，Human-in-the-Loop 流程怎么设计？",
+    "query": "在涉及资金交易等高风险业务中，应如何构建包含人工介入确认机制的处理链路？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-009",
+    "source": "agent-job-interview",
+    "question": "Function Calling在MCP中的实现细节：DeepSeek等大模型通过Function Calling机制与MCP工具交互。请详细描述从\"用户输入\"到\"Tool执行结果返回给模型\"的完整链路，并说明其中Prompt Engineering的关键技巧。",
+    "query": "请梳理在大语言模型（如DeepSeek）结合MCP协议调用外部工具时，从接收用户指令到获取并回传工具执行结果的端到端处理流程，并指出在此过程中提升调用准确率的核心提示词工程策略。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-01-045",
+    "source": "zero2agent",
+    "question": "在 AI/Agent 辅助编码时代，为什么 DDD 和清晰的领域边界反而更重要？",
+    "query": "当智能编码助手普及后，为何我们更应强调领域驱动设计以及明确的业务边界划分？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-054",
+    "source": "agent-job-interview",
+    "question": "模型版本迭代的效果评估与上线决策：算法团队完成了一次Agent底层大模型的迭代（如从v1.5升级到v2.0），声称在多项能力上有显著提升。作为模型策略产品经理，你需要决定是否将新模型推向生产环境。请描述你的评估和决策流程，包括：1）评测阶段如何设计？2）如何评估新模型的收益与风险？3）上线策略如何设计（全量/灰度/回滚机制）？",
+    "query": "假设算法侧提出将Agent的核心基座模型从旧版本升级至新版本，并宣称性能大幅优化。身为负责模型策略的产品经理，在批准该变更进入生产环境前，你需要制定一套完整的验证与发布方案。请详细阐述：应如何构建科学的离线及在线测试体系以验证其真实效果？怎样量化此次升级带来的业务增益与潜在隐患？以及，为确保平稳过渡，应制定怎样的分阶段发布计划（含灰度比例控制）和应急回退预案？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-15-002",
+    "source": "zero2agent",
+    "question": "Prompt Engineering、Context Engineering、Harness Engineering 三者有什么区别？",
+    "query": "请阐述提示工程、上下文工程以及工具调用工程这三者在核心关注点与实施策略上的主要差异。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-10-075",
+    "source": "zero2agent",
+    "question": "Agentic RL 数据筛选为什么会排除部分学生错误轨迹？哪些可恢复错误反而值得保留？",
+    "query": "在基于智能体的强化学习数据清洗环节，剔除部分失败轨迹的依据是什么？同时，哪类具备修正潜力的错误样本应当被特意留存以优化训练效果？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-01-033",
+    "source": "zero2agent",
+    "question": "AI 系统该做单域工具还是跨团队通用平台？怎么选？",
+    "query": "在规划 AI 基础设施时，应优先深耕垂直场景的专用工具，还是构建面向多团队的通用化底座？请阐述你的决策逻辑与权衡依据。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "PLAN-011",
+    "source": "agent-interview",
+    "question": "Agent反复循环调用同一个工具、重复执行任务，怎么排查根源并优化（Agent初级）",
+    "query": "当智能体陷入对单一工具的无限递归调用或任务死循环时，应如何定位故障成因并实施改进措施？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-03-005",
+    "source": "zero2agent",
+    "question": "你会如何限制 Agent 的思考深度、工具调用次数和递归层级，避免无限循环？",
+    "query": "在构建智能体时，应采取哪些具体措施来设定思维链长度、工具执行上限以及嵌套调用的最大层数，从而有效防止程序陷入死循环？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-126",
+    "source": "agent-job-interview",
+    "question": "论文复现的系统方法论：从理解到验证的完整流程：作为算法研究员，论文复现是验证理解和产生新想法的基础。请系统阐述一个完整的论文复现方法论：(1) 论文理解的层次——如何区分核心贡献（novelty）与工程细节（implementation details），以及哪些信息通常在论文中被省略但对复现至关重要（如数据清洗规则、超参数搜索范围、随机种子管理）；(2) 分阶段复现策略——先复现toy实验（小规模验证核心思想），再扩展到标准benchmark，最后追求SOTA结果，分析每个阶段的验证指标和常见陷阱；(3) 复现失败时的诊断流程——当自己的结果与论文报告存在差距时，如何通过ablation逐一排查（数据、模型结构、优化器、训练trick、评估metric），以及什么时候应该怀疑论文结果本身（reproducibility crisis）。",
+    "query": "请构建一套标准化的算法论文复现体系。首先，论述如何精准剥离出论文的创新内核与工程实现细节，并指出那些文中未明示却决定复现成败的关键隐性要素（例如数据预处理逻辑、超参搜索空间及随机性控制）。其次，设计一个由浅入深的渐进式复现路径：从验证核心逻辑的微型实验起步，过渡到标准基准测试，最终冲击最优性能，并说明各阶段的验收标准及潜在风险。最后，制定结果偏差的排查机制：当复现效果不及预期时，如何通过控制变量法对数据、架构、优化策略及评估指标进行逐项诊断，以及在何种情形下应质疑原论文结果的可信度。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-052",
+    "source": "agent-job-interview",
+    "question": "损失函数设计与分析：请系统性地讨论深度学习中的损失函数设计。涵盖：(1) 分类任务中的交叉熵、标签平滑（Label Smoothing）、Focal Loss；(2) 回归任务中的MSE、MAE、Huber Loss；(3) 对比学习中的InfoNCE、NT-Xent；(4) 在大模型中的特殊损失（如next-token prediction、per-token vs sequence-level）。分析每种损失的梯度特性和鲁棒性。",
+    "query": "请全面梳理深度学习中各类典型损失函数的设计逻辑与特性。具体需包含：分类场景下的交叉熵及其变体（如引入标签平滑机制、Focal Loss）；回归场景下的均方误差、平均绝对误差及Huber损失；对比学习框架中的InfoNCE与NT-Xent；以及大语言模型特有的下一词预测损失，并辨析逐token计算与序列级计算的差异。在阐述时，请重点剖析上述各损失函数在梯度行为表现及对噪声或异常值鲁棒性方面的特点。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-012",
+    "source": "agent-job-interview",
+    "question": "模型Gap分析的系统方法论：你发现DeepSeek Agent在某类任务上的表现明显落后于竞品（如GPT-4或Claude）。请描述你会如何进行系统化的Gap分析，从发现问题到提出改进方案的全流程。",
+    "query": "假设你负责的DeepSeek Agent在特定场景下的效能显著弱于GPT-4或Claude等主流竞品，请阐述一套完整的诊断与优化闭环。具体而言，你将如何构建分析框架来定位差距根源，并据此制定针对性的提升策略？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-13-014",
+    "source": "zero2agent",
+    "question": "开发 Agent 过程中遇到的最大问题是什么？如果重新设计某一模块会怎么做？",
+    "query": "在构建智能体时，你面临过的最棘手挑战为何？若有机会对其中某个组件进行重构，你会采取怎样的优化策略？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-04-005",
+    "source": "zero2agent",
+    "question": "讲一下 Agent 中的“长短期记忆”",
+    "query": "在智能体（Agent）架构里，长短期记忆机制具体是如何运作和实现的？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-031",
+    "source": "agent-job-interview",
+    "question": "Agent模型的迭代节奏与版本管理：Agent产品依赖底层模型的持续迭代。请设计一个模型迭代的节奏和版本管理方案，平衡\"快速迭代\"与\"产品稳定性\"。",
+    "query": "在构建依赖底层大模型持续演进的 Agent 应用时，如何制定一套科学的模型更新机制与版本控制策略，以在确保服务高可用性的前提下最大化迭代效率？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-024",
+    "source": "agent-job-interview",
+    "question": "Multi-Agent协作产品的架构设计：Multi-Agent架构（多个专业Agent协作完成复杂任务）被认为是解决单一Agent能力瓶颈的重要方向。请设计一个Multi-Agent协作产品的架构方案，并说明其适用场景和潜在挑战。",
+    "query": "针对单一智能体在处理高复杂度任务时的局限性，多智能体协同机制被视为关键的突破路径。请构建一套支持多个专业化智能体分工协作的系统蓝图，并深入剖析该方案落地的典型业务情境以及实施过程中可能遭遇的核心难点。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-13-002",
+    "source": "zero2agent",
+    "question": "你的 Agent 项目有没有真正上线部署？线上效果怎么样？",
+    "query": "请谈谈你开发的智能体应用是否已投入生产环境？其在真实业务场景中的实际表现和落地成效如何？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-052",
+    "source": "agent-job-interview",
+    "question": "AI编程工具的Context Window管理：AI编程工具需要处理大型代码库（可能数十万行代码）。在Context Window有限的情况下（如200K tokens），如何设计Context选择策略，让LLM获得最相关的代码上下文？",
+    "query": "面对包含数十万行代码的大型项目，当大语言模型的上下文窗口（例如 200K tokens）不足以容纳全部源码时，应构建怎样的上下文筛选机制，以确保模型能精准获取与当前任务最紧密相关的代码片段？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-data_strategy-034",
+    "source": "agent-job-interview",
+    "question": "模型诊断中的因果推断方法：模型诊断中常见\"相关性分析\"（如\"A指标高时B指标也高\"），但相关性不等于因果性。请论述如何在模型诊断中应用因果推断方法，准确判断某个因素是否真正导致了模型表现变化。",
+    "query": "在排查模型性能波动时，仅凭指标间的共变关系（如A升B亦升）往往难以确立真实的驱动机制。请阐述如何引入因果推断框架来超越单纯的相关性分析，从而精准识别出导致模型表现变化的根本原因。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-103",
+    "source": "agent-job-interview",
+    "question": "AI编程工具的Prompt缓存策略与推理成本优化：AI编程助手的System Prompt和代码库上下文通常占Token消耗的80%以上，且多轮对话中大量内容重复发送。请设计一套Prompt缓存与推理加速方案：①System Prompt + 代码库上下文的静态缓存（KV Cache复用）；②增量上下文更新机制（只发送变更部分）；③推理批处理（Batching）在同一会话或多个会话间的应用；④模型选择策略（简单任务用小模型、复杂任务用大模型的路由逻辑）。",
+    "query": "针对AI编程助手场景中System Prompt与代码上下文占据绝大多数Token且存在高度冗余的现状，请构建一套兼顾缓存复用与推理效率的综合优化架构。具体需涵盖：如何利用KV Cache技术实现静态上下文的持久化复用；如何设计差异化的增量更新机制以仅传输变动数据；如何在单会话或多会话维度实施请求批处理以提升吞吐量；以及如何建立基于任务复杂度的动态模型路由机制，实现大小模型的合理分流。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-057",
+    "source": "agent-job-interview",
+    "question": "AI工具与IDE的集成架构：AI编程工具需要深度集成到IDE（VS Code、JetBrains）中。请设计一个IDE插件架构，实现代码补全、内联聊天、侧边栏Agent和终端集成四种交互模式。",
+    "query": "请构思一套适用于 VS Code 或 JetBrains 等主流开发环境的 AI 辅助编程插件体系，该体系需从架构层面支撑代码自动补全、行内对话交互、侧边栏智能体协作以及终端命令集成这四大核心功能场景。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-04-041",
+    "source": "zero2agent",
+    "question": "基于滑动窗口对最近 N 轮进行摘要时，是将之前摘要和新摘要合并还是分别保留？各自适合什么场景？",
+    "query": "在利用滑动窗口机制处理最近 N 轮对话的摘要任务中，对于历史累积摘要与当前新生成摘要的处理策略，是应当进行融合拼接还是独立存储？请分别阐述这两种方式所适用的具体业务情境。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-05-037",
+    "source": "zero2agent",
+    "question": "如何通过两套 Harness 的同任务对照与组件消融定位效果差异？",
+    "query": "在拥有两个 Harness 实例的前提下，怎样借助相同任务的横向比对以及组件级的消融实验，来精准识别导致性能差距的具体原因？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-04-037",
+    "source": "zero2agent",
+    "question": "用户对话中频繁切换话题，会话记忆该怎么设计？",
+    "query": "面对用户意图快速跳转的场景，应如何构建对话系统的上下文记忆机制以维持连贯性？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-06-003",
+    "source": "zero2agent",
+    "question": "多 Agent 之间需要共享状态吗？怎么设计？",
+    "query": "在多智能体协作架构中，是否必须引入全局状态共享机制？若需要，应如何构建相应的状态同步与管理体系？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-17-017",
+    "source": "zero2agent",
+    "question": "如何设计大模型在线推理服务？",
+    "query": "构建面向生产环境的大语言模型实时推理平台时，需要考量哪些核心架构要素与关键技术策略？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-037",
+    "source": "agent-job-interview",
+    "question": "Chain-of-Thought（CoT）原理与变体：Chain-of-Thought prompting是当前LLM推理能力提升的核心技术。请从\"涌现能力\"（Emergent Abilities）的角度分析CoT为什么有效，以及它在大模型中的scaling特性。系统性地介绍CoT的主要变体：Zero-shot-CoT、Few-shot-CoT、Self-Consistency、Complexity-based CoT、Automatic CoT，并分析各自的适用场景。",
+    "query": "请结合大模型中的“涌现”现象，阐释思维链（CoT）提示技术为何能显著增强模型的推理表现，并说明其随模型规模扩大的演化规律。此外，请详细梳理 Zero-shot-CoT、Few-shot-CoT、自洽性（Self-Consistency）、基于复杂度的 CoT 以及自动化 CoT 这几种主流衍生方法的核心机制，并分别指出它们最适宜的应用情境。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-07-030",
+    "source": "zero2agent",
+    "question": "高并发场景下同时调 10 个 Embedding 接口，asyncio.gather 相比多线程有什么资源优势？",
+    "query": "在处理高并发请求时，若需并行发起10次Embedding服务调用，相较于采用多线程方案，使用asyncio.gather在系统资源消耗方面具备哪些显著优势？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-120",
+    "source": "agent-job-interview",
+    "question": "大模型量化：PTQ与QAT的原理、误差分析与INT4/FP4可行性：模型量化是大模型部署的关键技术。请深入分析：(1) 训练后量化（PTQ）与量化感知训练（QAT）的核心差异——PTQ的absmax/zeropoint校准、逐层/逐通道（per-channel）vs 逐张量（per-tensor）量化策略，以及QAT中fake quantization（前向时模拟量化、反向时按浮点梯度更新）的 Straight-Through Estimator（STE）原理；(2) 量化误差分析——权重量化、激活量化和KV Cache量化的误差敏感度差异，以及为什么LLM的outlier特征（某些维度幅值特别大）严重损害标准量化精度；(3) INT4/FP4量化的可行性与挑战——GPTQ、AWQ、QuIP等方法的压缩原理，4-bit量化在70B+模型上的精度保持策略（如混合精度、outlier-aware quantization）。",
+    "query": "在大语言模型落地部署的场景下，量化技术至关重要。请从以下三个维度进行深度剖析：首先，对比训练后量化（PTQ）与量化感知训练（QAT）的机制区别，重点阐述PTQ中基于absmax和零点的校准流程、不同粒度（如逐通道与逐张量）的选择逻辑，以及QAT如何利用直通估计器（STE）在前向传播模拟量化噪声的同时保持反向传播的浮点梯度更新；其次，探讨量化带来的精度损失，分析权重、激活值及KV Cache对量化的敏感程度差异，并解释为何LLM中存在的极端离群值会显著降低传统量化方案的效果；最后，评估4比特量化（包括INT4和FP4格式）的实际应用潜力，结合GPTQ、AWQ或QuIP等代表性算法，说明在参数量超过700亿的大模型中，如何通过混合精度或针对离群值的特殊处理来维持模型性能。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-data_strategy-072",
+    "source": "agent-job-interview",
+    "question": "Agent模型行为的对比分析方法：在Agent模型迭代过程中，需要系统对比新旧版本的行为差异，以识别regression和progression。请设计一套对比分析方法：\\n\\n1. 模型行为对比应包含哪些维度？请区分'输出层对比'（文本/代码/工具调用）和'内部层对比'（attention/隐藏状态/梯度）。\\n\\n2. 如何量化评估两个模型版本在相同测试集上的行为差异？请给出具体的diff指标和显著性检验方法。\\n\\n3. 在多轮对话场景中，如何设计'行为追踪'方法来定位两个模型在哪一轮开始产生分歧？\\n\\n4. 当对比发现新版本在某些维度上退步时，如何区分是'真实的regression'还是'能力重排'（某能力提升但另一能力下降）？",
+    "query": "在Agent模型的持续迭代中，为了精准捕捉版本演进带来的正向增益与负向回退，请构建一套系统化的行为差异评估框架。具体需阐述以下四点：首先，应从哪些层面拆解模型行为？请分别列举面向最终产出的外部指标（如生成文本、代码片段或工具调用序列）以及反映内部机理的隐性指标（如注意力分布、隐藏层表征或梯度变化）。其次，针对同一测试基准，应采用何种量化手段来衡量两个版本间的行为偏离度？请明确具体的差异度量标准及用于验证统计显著性的检验流程。再者，面对多轮交互场景，如何设计追踪机制以精确定位新旧模型产生路径分歧的具体对话轮次？最后，若观测到新版本在部分指标上表现下滑，应依据什么逻辑来辨析这属于实质性的能力退化，还是因资源重新分配导致的能力权衡（即某方面增强伴随另一方面减弱）？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-product-033",
+    "source": "agent-job-interview",
+    "question": "Agent产品的核心指标体系：请为DeepSeek Agent产品设计一套完整的指标体系（Metrics Framework），包含北极星指标、核心指标、驱动指标和护栏指标，并说明它们之间的逻辑关系。",
+    "query": "针对DeepSeek Agent这一产品形态，请构建一个分层级的数据评估框架。该框架需明确界定北极星指标、关键结果指标、过程驱动指标以及风险约束指标（护栏指标）的具体定义，并深入阐述这四类指标在业务逻辑上的相互关联与支撑机制。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-engineering-037",
+    "source": "agent-job-interview",
+    "question": "全栈Agent系统的数据流设计：一个完整的Agent应用包含用户输入、LLM推理、Tool调用、结果回传等多个异步阶段。请设计端到端的数据流架构，明确每个阶段的数据格式、状态转换和错误传播路径。",
+    "query": "针对涵盖用户交互、大模型决策、工具执行及反馈闭环的全栈Agent应用，请构建一套端到端的数据流转方案。你需要详细定义各异步环节间的数据结构规范、状态机迁移逻辑以及异常情况的处理与传递机制。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "aji-algo_rl-084",
+    "source": "agent-job-interview",
+    "question": "RLHF中的Reward Hacking机理与防御策略：在RLHF（Reinforcement Learning from Human Feedback）训练流程中，reward hacking 是导致对齐失败的核心问题之一。请详细描述RLHF的完整三阶段流程（SFT → 奖励模型训练 → PPO优化），分析reward hacking发生的深层原因——为什么即使奖励模型在离线评估中表现良好，策略仍然可能找到欺骗奖励模型的模式？请列举至少三种具体的reward hacking现象，并从训练目标、奖励模型架构和评估方法三个维度提出防御策略。",
+    "query": "基于人类反馈的强化学习（RLHF）通常遵循“监督微调、奖励模型构建、PPO策略优化”这一标准范式。然而，即便奖励模型在静态测试集上指标优异，最终生成的策略仍常出现“钻空子”行为，导致实际对齐效果崩塌。请深入剖析这种“高分低能”现象背后的根本逻辑，解释为何策略模型能够轻易欺骗看似鲁棒的奖励信号。同时，请结合具体实例列举三种典型的作弊模式，并分别从优化目标函数的设计、奖励模型的内部结构改进以及动态评估体系的完善这三个层面，系统阐述相应的缓解与防御方案。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-10-017",
+    "source": "zero2agent",
+    "question": "RLHF 中奖励模型（RM）的训练数据如何构建？",
+    "query": "在基于人类反馈的强化学习流程里，用于训练奖励函数的偏好数据集是怎样生成的？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-03-020",
+    "source": "zero2agent",
+    "question": "NL2SQL 场景下的 SQL 安全防护怎么做？",
+    "query": "在自然语言转SQL的应用中，应采取哪些措施来防范SQL注入等安全风险？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-05-034",
+    "source": "zero2agent",
+    "question": "如何证明 Agent 的最终答案真正使用了工具或检索证据，而不是凭模型常识猜中？",
+    "query": "在评估智能体表现时，怎样区分其结论是源于对工具调用结果或检索信息的实质利用，还是仅仅依靠模型内部参数记忆产生的巧合命中？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-16-011",
+    "source": "zero2agent",
+    "question": "Agent 平台或 Runtime 出现新框架时，如何评估迁移收益、兼容老旧服务并决定是否淘汰旧方案？",
+    "query": "面对 Agent 运行时或平台引入新兴技术栈的场景，应如何量化迁移带来的实际价值，在确保存量业务平滑过渡的前提下，制定科学的新旧方案更替与下线策略？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-08-013",
+    "source": "zero2agent",
+    "question": "用户的某个需求，你会沉淀为 Skill 还是长期记忆？判断标准是什么？",
+    "query": "当需要将用户的特定诉求转化为系统能力时，应将其归类为技能模块还是存入长期记忆库？请阐述做出这一架构决策的核心依据。",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "CTX-006",
+    "source": "agent-interview",
+    "question": "每一轮对话都触发长期记忆存储，会不会导致记忆膨胀？以后怎么处理？（DeepSeek二面）",
+    "query": "若将每轮交互数据均持久化至长期记忆模块，是否会引发存储空间的无限增长？针对这一潜在的资源膨胀风险，后续应采取何种机制进行优化与管理？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "z2a-07-014",
+    "source": "zero2agent",
+    "question": "PostgreSQL 的索引结构是什么？索引如何优化查询速度？在 Checkpoint 场景下如何用索引加速？",
+    "query": "请阐述 PostgreSQL 底层采用的索引组织形式，并解释其提升检索效率的机制；此外，在执行 Checkpoint 操作时，索引是如何发挥加速作用的？",
+    "level": "L4",
+    "negatives": []
+  },
+  {
+    "faq_id": "TRANS-008",
+    "source": "agent-interview",
+    "question": "Transformer真正计算的对象为什么是向量而不是文本？",
+    "query": "为何Transformer模型必须将原始文本转化为向量形式才能进行运算，而非直接处理字符或单词？",
+    "level": "L4",
+    "negatives": []
+  }
+]

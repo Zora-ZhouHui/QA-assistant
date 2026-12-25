@@ -3,7 +3,9 @@
 模型在首次调用时才加载（懒加载），这样启动 Web 服务时不会立即占用内存，
 也不会在还没安装依赖 / 下载模型时就报错。
 """
+
 import os
+import threading
 from functools import lru_cache
 from pathlib import Path
 from typing import List
@@ -17,9 +19,12 @@ _QUERY_INSTRUCTION = "为这个句子生成表示以用于检索相关文章："
 class Embedder:
     def __init__(self) -> None:
         self._model = None
+        self._loading = threading.Lock()
 
     def _ensure_loaded(self):
-        if self._model is None:
+        with self._loading:
+            if self._model is not None:
+                return self._model
             # 国内网络直连 huggingface.co 常常超时，默认走镜像站。
             # huggingface_hub 在 import 时读取 HF_ENDPOINT 环境变量，因此必须
             # 在 import sentence_transformers 之前设置；setdefault 让 shell 里
@@ -41,9 +46,7 @@ class Embedder:
     def embed_query(self, text: str) -> List[float]:
         """问题向量化（单条，带检索指令）。"""
         model = self._ensure_loaded()
-        vector = model.encode(
-            _QUERY_INSTRUCTION + text, normalize_embeddings=True
-        )
+        vector = model.encode(_QUERY_INSTRUCTION + text, normalize_embeddings=True)
         return vector.tolist()
 
 

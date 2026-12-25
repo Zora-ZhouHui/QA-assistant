@@ -10,13 +10,13 @@
 服务启动时会自动扫描 data/ 目录，把知识文件解析、切片、向量化后写入 Chroma，
 启动完成即可直接提问（见 app/services/indexer.py）。
 """
+
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, JSONResponse
-from app.services.retrieval.faq_bm25 import faq_index
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
@@ -27,6 +27,7 @@ from app.core.vectorstore import get_vector_store
 from app.services.faq_indexer import sync_faq
 from app.services.indexer import sync_index
 from app.services.retrieval import build_sparse_index
+from app.services.retrieval.faq_bm25 import faq_index
 
 # D2L 爬虫属于数据采集管线（app/services/data_pipeline/，已在 .gitignore 中
 # 忽略，不随功能代码发布）。采用可选导入：该目录缺失时应用照常启动，
@@ -50,6 +51,22 @@ WEB_STATIC_DIR = Path(__file__).parent / "web" / "static"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from app.services.memory import get_memory_service
+    from app.services.runtime import manager
+
+    settings.sessions_dir.mkdir(parents=True, exist_ok=True)
+    mem = get_memory_service()
+    await mem.open()
+    try:
+        async with index_lifespan(app):
+            yield
+    finally:
+        await manager.close()
+        await mem.engine.dispose()
+
+
+@asynccontextmanager
+async def index_lifespan(app: FastAPI):
     # 会话记忆目录：每个 session 一个子目录，启动时确保存在
     settings.sessions_dir.mkdir(parents=True, exist_ok=True)
 
@@ -63,10 +80,17 @@ async def lifespan(app: FastAPI):
     # 都是 CPU/IO 密集的同步流程，放线程池避免阻塞事件循环。
     # crawl_all_pages 来自被 gitignore 的数据管线；目录缺失时为 None，
     # 必须跳过——直接传 None 给 run_in_threadpool 会抛 TypeError 阻断启动。
-    app.state.index = dict(ready=False, mode=settings.retrieval_mode, top_k=settings.top_k,
-                           policy=settings.agent_policy, rewrite=settings.query_rewrite,
-                           evidence_check=settings.evidence_check, rerank=settings.rerank_enabled,
-                           max_rounds=settings.search_max_rounds, max_calls=settings.max_tool_calls)
+    app.state.index = dict(
+        ready=False,
+        mode=settings.retrieval_mode,
+        top_k=settings.top_k,
+        policy=settings.agent_policy,
+        rewrite=settings.query_rewrite,
+        evidence_check=settings.evidence_check,
+        rerank=settings.rerank_enabled,
+        max_rounds=settings.search_max_rounds,
+        max_calls=settings.max_tool_calls,
+    )
     if settings.retrieval_mode == "bm25":
         faq_index.cache_clear()
         try:
@@ -91,11 +115,15 @@ async def lifespan(app: FastAPI):
     count = await run_in_threadpool(store.count_faq)
     chunks = await run_in_threadpool(store.count)
     failures = docs["failed"] + faq["failed"] + faq["failed_sources"]
-    if settings.retrieval_mode in {"rrf","hybrid"} and not sparse:
+    if settings.retrieval_mode in {"rrf", "hybrid"} and not sparse:
         failures += 1
     expected = faq["indexed"] + faq["updated"] + faq["skipped"]
-    app.state.index.update(ready=not failures and count >= expected and count + chunks > 0,
-                           faq_count=count, chunks=chunks, failures=failures)
+    app.state.index.update(
+        ready=not failures and count >= expected and count + chunks > 0,
+        faq_count=count,
+        chunks=chunks,
+        failures=failures,
+    )
     yield
 
 
@@ -113,7 +141,6 @@ app.mount("/static", StaticFiles(directory=WEB_STATIC_DIR), name="static")
 def index() -> FileResponse:
     """首页：聊天界面。"""
     return FileResponse(WEB_STATIC_DIR / "index.html")
-
 
 
 @app.get("/health/live")
