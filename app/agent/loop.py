@@ -41,6 +41,7 @@ class AgentService:
         session_id: Optional[str] = None,
         user_instruction: Optional[str] = None,
         top_k: Optional[int] = None,
+        run=None,
     ) -> AsyncGenerator[Dict[str, Any], None]:
         """运行一轮问答，产出与 SSE 对应的事件流：
         {"type": "token", "content": str}            —— 回答文本增量
@@ -61,7 +62,7 @@ class AgentService:
         executors = TOOL_EXECUTORS
         include_vision_lookup = False
         if session_id:
-            if find_session_images(session_id):
+            if await find_session_images(session_id):
                 include_vision_lookup = True
                 executors = {**TOOL_EXECUTORS, "vision_lookup": make_executor(session_id)}
 
@@ -112,6 +113,47 @@ class AgentService:
         elif "kb_search" in policy.required and not terms["kb_search"]:
             fallback = "请补充想查询的具体问题。"
             state.stop = "clarify"
+        # Store boundaries only. If a tool batch was interrupted, replay its saved
+        # read-only results before continuing, never restore partial answer tokens.
+        saved = json.loads(json.dumps(run.state.get("agent"))) if run else None
+        replay = None
+        if saved:
+            messages = saved["messages"]
+            state = AgentState.restore(saved["state"])
+            pending = saved["pending"]
+            executed_rounds = saved["rounds"]
+            llm_calls = saved["llm_calls"]
+            usage_total = saved["usage"]
+            insufficient = saved["insufficient"]
+            fallback = saved["fallback"]
+            replay = saved.get("plan")
+            query = saved["query"]
+            for doc in state.documents.values():
+                yield dict(
+                    type="sources" if doc["tool"] == "kb_search" else "web_sources",
+                    documents=[doc],
+                    round=doc["retrieval_round"],
+                    elapsed_ms=0,
+                )
+
+        async def checkpoint(plan=None, results=None):
+            if run:
+                await run.save(
+                    agent=dict(
+                        messages=messages,
+                        state=state.snapshot(),
+                        pending=pending,
+                        rounds=executed_rounds,
+                        llm_calls=llm_calls,
+                        usage=usage_total,
+                        query=query,
+                        insufficient=insufficient,
+                        fallback=fallback,
+                        plan=plan,
+                        results=results,
+                    )
+                )
+
         while not fallback:
             available = (
                 state.stop != "sufficient"
@@ -120,15 +162,18 @@ class AgentService:
                 and state.stagnant < settings.max_consecutive_empty
             )
             missing = set(policy.required) - state.successful
-            if missing and not pending:
+            if replay is None and missing and not pending:
                 fallback = "指定来源没有返回可用证据，请补充关键词、版本或相关资料。"
                 state.stop = "missing_evidence"
                 break
-            if insufficient and (not available or not pending):
+            if replay is None and insufficient and (not available or not pending):
                 state.stop = "insufficient"
                 fallback = "当前资料不足以确认结论，请补充问题背景或提供相关资料。"
                 break
-            if pending and available:
+            if replay is not None:
+                tool_calls = replay
+                replay = None
+            elif pending and available:
                 # 强制检索与补查复用相同的执行、预算和证据处理路径。
                 tool_calls = [
                     dict(
@@ -166,10 +211,16 @@ class AgentService:
                     fallback = "工具调用已停止，无法进一步核实。"
                     break
 
+            cached = saved.get("results") if saved and saved.get("plan") else None
+            saved = None
+            if run and cached is None:
+                await checkpoint(tool_calls)
             executed_rounds += 1
             messages.append(dict(role="assistant", content=None, tool_calls=tool_calls))
             new_count = 0
             kb_unavailable = False
+            batch = []
+            reserved = set()
             for call in tool_calls:
                 func = call.get("function", {})
                 name = func.get("name", "")
@@ -183,7 +234,7 @@ class AgentService:
                     error = "工具未授权"
                 elif not q:
                     error = "检索词格式错误或超长"
-                elif key in state.seen:
+                elif key in state.seen or key in reserved:
                     error = "重复调用已拦截，请换关键词或使用已有证据"
                 elif len(state.calls) >= settings.max_tool_calls:
                     error = "工具预算耗尽"
@@ -191,6 +242,7 @@ class AgentService:
                     reply["content"] = error
                     yield dict(type="guard", message=error, tool=name)
                     continue
+                reserved.add(key)
                 state.calls.append(name)
                 event_type = {
                     "kb_search": "kb_searching",
@@ -198,6 +250,10 @@ class AgentService:
                     "vision_lookup": "vision_lookup",
                 }[name]
                 yield dict(type=event_type, query=q, round=executed_rounds)
+                batch.append((name, arguments, q, key, reply))
+
+            # Each accepted call owns one budget slot. No shared writes inside workers.
+            async def invoke(name, arguments, *_):
                 start = time.monotonic()
                 try:
                     result = await asyncio.wait_for(
@@ -209,6 +265,28 @@ class AgentService:
                     logger.exception("工具执行失败 %s", name)
                     result = {"output": "工具执行异常", "error": "exception"}
                 elapsed = round((time.monotonic() - start) * 1000)
+                return result, elapsed
+
+            # Only currently registered read-only tools may share a batch.
+            # Persist each completion separately, merge in original call order.
+            if cached is None:
+                cached = [None] * len(batch)
+            save_lock = asyncio.Lock()
+
+            async def resolve(i, job):
+                if cached[i] is None:
+                    result = await invoke(*job)
+                    async with save_lock:
+                        cached[i] = result
+                        if run:
+                            await run.save(agent={**run.state["agent"], "results": cached})
+
+            async with asyncio.TaskGroup() as group:
+                for i, job in enumerate(batch):
+                    group.create_task(resolve(i, job))
+            for (name, arguments, q, key, reply), (result, elapsed) in zip(
+                batch, cached, strict=True
+            ):
                 vision = (result.get("vision_text") or "").strip()
                 rows = result.get("kb_results") or result.get("web_results") or []
                 docs = state.add(name, q, rows, executed_rounds)
@@ -238,7 +316,11 @@ class AgentService:
                         elapsed_ms=elapsed,
                     )
                 else:
-                    if name == "kb_search" and result.get("error") in {"timeout","unavailable","exception"}:
+                    if name == "kb_search" and result.get("error") in {
+                        "timeout",
+                        "unavailable",
+                        "exception",
+                    }:
                         kb_unavailable = True
                     error = "没有新增证据" if rows else result.get("output") or "检索无结果"
                     reply["content"] = error + " 可改写关键词补查，不得虚构依据。"
@@ -294,6 +376,7 @@ class AgentService:
                 round=executed_rounds,
             )
             if state.stop != "completed":
+                await checkpoint()
                 continue
             if state.stagnant >= settings.max_consecutive_empty:
                 state.stop = "no_progress"
@@ -304,6 +387,8 @@ class AgentService:
                 state.stop = "budget"
             if state.stop in {"budget", "no_progress"}:
                 messages[-1]["content"] += " 工具已收回，请基于已核实的证据回答或说明不足。"
+
+            await checkpoint()
 
         if not fallback and not "".join(answer).strip():
             raise RuntimeError("模型未返回有效文本")

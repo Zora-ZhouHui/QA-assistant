@@ -5,9 +5,9 @@
 JSON 加载，不再实时抓取 GitHub；源仓库有更新时，重跑洗数脚本刷新 JSON 即可。
 
 同步逻辑沿用 indexer.py 的 manifest 模式：
-  - 用 data/faq_manifest.json 记录每道题答案的 md5 签名
+  - 用 data/faq_manifest.json 记录每道题内容的 md5 签名
   - 签名一致跳过，避免每次启动都重算 embedding（bge 向量化是 CPU 密集操作）
-  - 答案变了 → 删旧 + 重新入库
+  - 答案变了 → 批量覆盖入库
   - 题被删了 → 清掉对应向量
   - faq collection 为空但 manifest 非空（被手动清过） → 全部重建
 
@@ -19,16 +19,17 @@ JSON 加载，不再实时抓取 GitHub；源仓库有更新时，重跑洗数�
 
 注意：FAQ 只对 question 做 embedding，answer 仅进 metadata，参见 vectorstore.add_faq。
 """
+
 import hashlib
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import settings
+from app.core.embeddings import get_embedder
 from app.core.vectorstore import get_vector_store
 from app.services.embedding_snapshot import get_snapshot
 from app.services.faq_loader import load_faqs_by_source
-from app.services.rag import get_rag_service
 
 logger = logging.getLogger("faq_indexer")
 
@@ -51,20 +52,24 @@ class FaqManifest:
         import json
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(
             json.dumps(self._entries, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
 
+        tmp.replace(self.path)
+
     def get(self, faq_id: str) -> Optional[Dict[str, Any]]:
         return self._entries.get(faq_id)
 
-    def upsert(self, faq_id: str, **fields: Any) -> None:
+    def upsert(self, faq_id: str, persist=True, **fields: Any) -> None:
         entry = self._entries.get(faq_id, {})
         entry.update(fields)
         entry["faq_id"] = faq_id
         self._entries[faq_id] = entry
-        self._save()
+        if persist:
+            self._save()
 
     def remove(self, faq_id: str) -> None:
         if self._entries.pop(faq_id, None) is not None:
@@ -95,20 +100,19 @@ def sync_faq() -> Dict[str, int]:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     manifest = FaqManifest(settings.faq_manifest_file)
     store = get_vector_store()
-    service = get_rag_service()
+    snapshot = get_snapshot()
 
     # 1. 从洗数 JSON 加载（失败的源只返回 CrawlFailure，不影响其他源）
     results = load_faqs_by_source()
     if not results:
         logger.warning("FAQ 数据文件为空或不可用，跳过同步")
-    failed_sources = [
-        name for name, res in results.items() if not isinstance(res, list)
-    ]
+    failed_sources = [name for name, res in results.items() if not isinstance(res, list)]
     if failed_sources:
         logger.warning("以下数据源加载失败，本轮跳过：%s", ", ".join(failed_sources))
 
     # 2. 向量库被清空过（例如手动删除了 data/chroma/）：清单失效，全部重建
-    force_rebuild = store.count_faq() == 0
+    stored_ids = store.faq_ids()
+    force_rebuild = not stored_ids
     if force_rebuild and manifest.all_ids():
         logger.info("检测到 faq collection 为空，将全部 FAQ 重新入库")
 
@@ -120,46 +124,45 @@ def sync_faq() -> Dict[str, int]:
             continue
 
         logger.info("[%s] 加载到 %d 道 FAQ，开始同步…", source_name, len(records))
-        current_ids = set()
-
+        current_ids = {r.faq_id for r in records}
+        pending = []
         for rec in records:
-            current_ids.add(rec.faq_id)
-            new_sig = _answer_signature(rec.answer)
-            old = None if force_rebuild else manifest.get(rec.faq_id)
-
-            # 签名一致：答案没动过，跳过重算
-            if old and old.get("signature") == new_sig:
+            sig = _answer_signature(repr((rec.question, rec.answer, rec.source_url, rec.section)))
+            old = manifest.get(rec.faq_id) if rec.faq_id in stored_ids else None
+            if old and old.get("signature") == sig:
                 skipped += 1
-                continue
+            else:
+                pending.append((rec, sig, old))
 
+        # Upsert first. A crash before manifest publication is safe to retry.
+        for offset in range(0, len(pending), settings.faq_batch_size):
+            batch = pending[offset : offset + settings.faq_batch_size]
+            rows = [r for r, _, _ in batch]
             try:
-                # 答案变了或新增：先删旧向量（幂等），再重新入库
-                store.delete_faq(rec.faq_id)
-                service.ingest_faq(
-                    faq_id=rec.faq_id,
-                    question=rec.question,
-                    answer=rec.answer,
-                    source_url=rec.source_url,
-                    section=rec.section,
+                vectors = get_embedder().embed_documents([r.question for r in rows])
+                store.upsert_faq_batch(rows, vectors)
+            except Exception:
+                failed += len(rows)
+                logger.exception("FAQ batch failed %s offset=%d", source_name, offset)
+                continue
+            for rec, sig, old in batch:
+                snapshot.replace_faq(
+                    rec.faq_id, rec.question, rec.section, rec.source_url, persist=False
                 )
                 manifest.upsert(
                     rec.faq_id,
-                    source=rec.source,
+                    persist=False,
+                    source=source_name,
                     source_url=rec.source_url,
                     locator=rec.locator,
                     section=rec.section,
-                    signature=new_sig,
+                    signature=sig,
                     ingested_at=datetime.now().isoformat(timespec="seconds"),
                 )
-                if old:
-                    updated += 1
-                    logger.info("[更新][%s] %s", source_name, rec.faq_id)
-                else:
-                    indexed += 1
-                    logger.info("[新增][%s] %s", source_name, rec.faq_id)
-            except Exception as e:
-                failed += 1
-                logger.error("[失败][%s] %s：%s", source_name, rec.faq_id, e)
+                updated += int(bool(old))
+                indexed += int(not old)
+            snapshot.save()
+            manifest._save()
 
         # 4. 源内清理：只删"属于本成功源、但本轮题目表里已不存在"的题。
         #    失败源 / 已从注册表移除的源不在此处理，其向量保留。
@@ -176,7 +179,11 @@ def sync_faq() -> Dict[str, int]:
 
     logger.info(
         "FAQ 同步完成：新增 %d，更新 %d，跳过（未变化）%d，移除 %d，失败 %d",
-        indexed, updated, skipped, removed, failed,
+        indexed,
+        updated,
+        skipped,
+        removed,
+        failed,
     )
     return {
         "indexed": indexed,

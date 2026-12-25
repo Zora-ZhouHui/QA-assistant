@@ -8,10 +8,13 @@ Agent 支持：
   只用 model/messages/tools/stream/temperature 等跨厂商通用字段，
   不依赖任何厂商私有的联网/知识库工具，因此可随 .env 无缝换厂商。
 """
+
 from functools import lru_cache
 from typing import Any, AsyncGenerator, Dict, List, Optional
 
 from app.config import settings
+from app.core.budget import current_budget
+from app.core.capacity import limit_stream
 
 
 class MissingAPIKey(RuntimeError):
@@ -27,9 +30,7 @@ class LLMClient:
         base_url = base_url or settings.llm_base_url
         api_key = api_key or settings.llm_api_key
         if not api_key:
-            raise MissingAPIKey(
-                "未配置 LLM_API_KEY：请复制 .env.example 为 .env 并填入你的密钥"
-            )
+            raise MissingAPIKey("未配置 LLM_API_KEY：请复制 .env.example 为 .env 并填入你的密钥")
         key = (base_url, api_key)
         if key not in self._clients:
             from openai import AsyncOpenAI
@@ -50,12 +51,11 @@ class LLMClient:
         的内部调用；本质是 stream_chat_with_tools 在 tools=None 时的薄封装，
         避免上层直接消费事件结构。
         """
-        async for event in self.stream_chat_with_tools(
-            messages, tools=None
-        ):
+        async for event in self.stream_chat_with_tools(messages, tools=None):
             if event["type"] == "token":
                 yield event["content"]
 
+    @limit_stream
     async def stream_chat_with_tools(
         self,
         messages: List[Dict[str, Any]],
@@ -94,39 +94,55 @@ class LLMClient:
         }
         if tools:
             kwargs["tools"] = tools
-        response = await client.chat.completions.create(**kwargs)
+        budget = current_budget.get()
+        if budget:
+            cap = await budget.reserve(model_id)
+            if cap is not None:
+                kwargs["max_tokens"] = cap
+            client = client.with_options(max_retries=0)
+        trunc = False
 
         # 流式 tool_calls 分片拼装：index → {id, name, arguments 增量累加}
         tool_acc: Dict[int, Dict[str, str]] = {}
         usage_seen: Optional[Dict[str, int]] = None
-        async for chunk in response:
-            # usage 挂在末个 chunk 上（choices 为空），先捕获再走 choices 判断
-            if getattr(chunk, "usage", None):
-                u = chunk.usage
-                usage_seen = {
-                    "prompt_tokens": u.prompt_tokens or 0,
-                    "completion_tokens": u.completion_tokens or 0,
-                    "total_tokens": u.total_tokens or 0,
-                }
-            if not chunk.choices:
-                continue
-            delta = chunk.choices[0].delta
-            if delta is None:
-                continue
-            if delta.content:
-                yield {"type": "token", "content": delta.content}
-            for tc in delta.tool_calls or []:
-                slot = tool_acc.setdefault(
-                    tc.index, {"id": "", "name": "", "arguments": ""}
-                )
-                if tc.id:
-                    slot["id"] = tc.id
-                if tc.function:
-                    if tc.function.name:
-                        slot["name"] = tc.function.name
-                    if tc.function.arguments:
-                        slot["arguments"] += tc.function.arguments
+        try:
+            response = await client.chat.completions.create(**kwargs)
+            async with response:
+                async for chunk in response:
+                    # usage 挂在末个 chunk 上（choices 为空），先捕获再走 choices 判断
+                    if getattr(chunk, "usage", None):
+                        u = chunk.usage
+                        usage_seen = {
+                            "prompt_tokens": u.prompt_tokens or 0,
+                            "completion_tokens": u.completion_tokens or 0,
+                            "total_tokens": u.total_tokens or 0,
+                        }
+                    if not chunk.choices:
+                        continue
+                    if getattr(chunk.choices[0], "finish_reason", None) == "length":
+                        trunc = True
+                    delta = chunk.choices[0].delta
+                    if delta is None:
+                        continue
+                    if delta.content:
+                        yield {"type": "token", "content": delta.content}
+                    for tc in delta.tool_calls or []:
+                        slot = tool_acc.setdefault(
+                            tc.index, {"id": "", "name": "", "arguments": ""}
+                        )
+                        if tc.id:
+                            slot["id"] = tc.id
+                        if tc.function:
+                            if tc.function.name:
+                                slot["name"] = tc.function.name
+                            if tc.function.arguments:
+                                slot["arguments"] += tc.function.arguments
 
+        finally:
+            if budget:
+                await budget.settle(model_id, usage_seen)
+        if trunc and budget and cap is not None:
+            budget.reject("模型输出达到长度限制，回答不完整")
         # 以"是否真的收到过分片"为准（部分兼容层的 finish_reason 不规范）
         if usage_seen:
             yield {"type": "usage", "usage": usage_seen, "model": model_id}

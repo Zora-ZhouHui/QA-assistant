@@ -7,9 +7,11 @@ schema 遵循 OpenAI function calling 标准格式（跨厂商通用）；
   web_results 非空 → loop 给结果接续编号后回灌模型 + 推送前端；
   web_results 为空 → output 文本（错误/空结果说明）直接回灌给模型降级。
 """
+
 import json
 from typing import Any, Dict
 
+from app.core.capacity import slot
 from app.services.search import SearchError, get_search_provider
 
 WEB_SEARCH_SCHEMA = {
@@ -41,13 +43,14 @@ async def run_web_search(arguments: str) -> Dict[str, Any]:
         return {"output": "错误：缺少有效的搜索词 query。", "web_results": []}
 
     try:
-        results = await get_search_provider().search(query)
+        async with slot("search"):
+            results = await get_search_provider().search(query)
     except SearchError:
         return {"error": "unavailable", "output": "检索服务不可用，请说明限制。"}
 
     if not results:
         return {
-            "output": f"搜索\"{query}\"没有返回结果。可换一组关键词重试，"
+            "output": f'搜索"{query}"没有返回结果。可换一组关键词重试，'
             "或基于已有知识回答并说明不确定性。",
             "web_results": [],
         }

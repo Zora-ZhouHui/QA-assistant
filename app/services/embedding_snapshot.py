@@ -12,6 +12,7 @@
   - 想看全量最新数据：python -m app.services.embedding_snapshot
     （只做解析/切片/爬取，不计算向量，也不读写 Chroma）
 """
+
 import json
 import logging
 from datetime import datetime
@@ -47,10 +48,13 @@ class EmbeddingSnapshot:
 
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(
             json.dumps(self._serialize(), ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+        tmp.replace(self.path)
 
     # ---------- docs ----------
     def replace_doc(

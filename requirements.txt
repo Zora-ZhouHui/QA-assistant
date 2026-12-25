@@ -19,3 +19,11 @@ beautifulsoup4>=4.12         # HTML
 
 # FAQ 爬虫（虽然 openai 已传递安装，显式声明更稳）
 httpx>=0.27
+
+SQLAlchemy[asyncio]>=2.0,<2.2
+aiosqlite>=0.20
+asyncmy>=0.2.10
+cryptography>=42
+
+# Optional fixture rendering for app.eval.run_console
+Pillow>=10

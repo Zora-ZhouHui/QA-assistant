@@ -1,37 +1,29 @@
-"""会话记忆：可读文件式存储 + 滚动摘要压缩。
+"""Append-only archive, versioned summary cursor and legacy JSONL migration."""
 
-存储布局（每个 session 一个目录）：
-  data/sessions/<session_id>/
-    ├── archive.jsonl    # 全量归档，只追加、永不改写（供历史查询展示给"人"看）
-    ├── messages.jsonl   # LLM 工作窗口：近轮原文，压缩时被重写裁剪（给 LLM 看）
-    └── summary.md       # 滚动摘要，每次压缩追加一段（便于 git diff 看演变）
-
-压缩视图与全量存储分离：
-  压缩只影响送入 LLM 的上下文（messages.jsonl + summary.md），
-  全量原文永远留在 archive.jsonl，历史查询读归档而非工作窗口。
-
-为什么用可读文件而不是内存/SQLite？
-  - 验证期需要直接打开看压缩是否得当；
-  - 可 diff、可手工编辑（改完下一轮 LLM 即读改后版本）；
-  - 单机单用户场景，无并发压力，文件 IO 足够。
-  跨会话/多 worker/多用户时再升级为 SQLite，上层接口不变。
-
-压缩策略（滚动）：
-  近轮原文估算 token 超过 memory_window_tokens 时，从最老的开始取出一批，
-  喂给 LLM 压成 ≤300 字摘要，append 到 summary.md，并从 messages.jsonl 删掉那批。
-  越老的越压缩、越新的越完整——这是所有记忆方案的本质。
-"""
 import json
 import re
-import shutil
+import uuid
 from datetime import datetime
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Dict, List
+
+from sqlalchemy import delete, insert, select, update
 
 from app.config import settings
 from app.core.contracts import SessionMemory
 from app.core.llm import get_llm_client
+from app.services.database import (
+    dump,
+    engine_for,
+    events,
+    imports,
+    initialize,
+    messages,
+    runs,
+    sessions,
+    stamp,
+)
 
 # session_id 白名单：只允许字母数字/_/-，长度 8-128。
 # UUID 满足此格式；这同时防住路径穿越（../ 等）。
@@ -53,12 +45,6 @@ class MemoryService:
         if not _SESSION_ID_RE.match(session_id):
             raise ValueError(f"非法 session_id: {session_id!r}")
 
-    def _dir(self, session_id: str) -> Path:
-        d = settings.sessions_dir / session_id
-        d.mkdir(parents=True, exist_ok=True)
-        return d
-
-    # ---------- 读写 ----------
     @staticmethod
     def _read_jsonl(path: Path) -> List[Dict[str, str]]:
         """逐行读 jsonl，返回消息列表；文件不存在视为空。"""
@@ -70,99 +56,164 @@ class MemoryService:
                     messages.append(json.loads(line))
         return messages
 
-    def load(self, session_id: str) -> SessionMemory:
-        """读出近轮原文与滚动摘要（LLM 工作窗口）。文件不存在视为空会话。"""
-        self._validate(session_id)
-        d = self._dir(session_id)
+    async def open(self):
+        self.engine = engine_for(
+            settings.database_url or f"sqlite+aiosqlite:///{settings.data_dir / 'roma.db'}"
+        )
+        await initialize(self.engine)
+        for d in settings.sessions_dir.iterdir():
+            if not d.is_dir() or not _SESSION_ID_RE.fullmatch(d.name):
+                continue
+            async with self.engine.begin() as c:
+                if await c.scalar(select(imports.c.sid).where(imports.c.sid == d.name)):
+                    continue
+                await c.execute(insert(imports).values(sid=d.name))
+                if await c.scalar(select(sessions.c.sid).where(sessions.c.sid == d.name)):
+                    continue
+                active = self._read_jsonl(d / "messages.jsonl")
+                archive = self._read_jsonl(d / "archive.jsonl") or active
+                summary = d / "summary.md"
+                prefix = max(0, len(archive) - len(active)) if summary.exists() else 0
+                if archive:
+                    contexts = [dict(role=m["role"], content=m["content"]) for m in archive]
+                    if active and len(active) <= len(archive):
+                        contexts[-len(active) :] = active
+                    await self.append_rows(c, d.name, archive, contexts, int(d.stat().st_mtime_ns))
+                    if summary.exists():
+                        cursor = (
+                            await c.scalar(
+                                select(messages.c.id)
+                                .where(messages.c.sid == d.name)
+                                .order_by(messages.c.id)
+                                .offset(prefix - 1)
+                                .limit(1)
+                            )
+                            if prefix
+                            else 0
+                        )
+                        await c.execute(
+                            update(sessions)
+                            .where(sessions.c.sid == d.name)
+                            .values(summary=summary.read_text(), cursor_id=cursor)
+                        )
+                for seq, e in enumerate(self._read_jsonl(d / "trace.jsonl")):
+                    await c.execute(
+                        insert(events).values(
+                            sid=d.name,
+                            rid="legacy-" + uuid.uuid4().hex,
+                            seq=seq,
+                            kind=e.get("type", "legacy"),
+                            payload=dump(e),
+                            stamp=stamp(),
+                        )
+                    )
 
-        summary_file = d / "summary.md"
-        running_summary = summary_file.read_text(encoding="utf-8") if summary_file.exists() else ""
-        messages = self._read_jsonl(d / "messages.jsonl")
-        return SessionMemory(messages=messages, running_summary=running_summary)
+    async def append_rows(self, c, sid, archive, contexts, when=None):
+        self._validate(sid)
+        values = dict(updated=when or stamp())
+        if not await c.scalar(select(sessions.c.sid).where(sessions.c.sid == sid)):
+            await c.execute(
+                insert(sessions).values(
+                    sid=sid,
+                    title=archive[0]["content"][:30] or "截图提问",
+                    generation=uuid.uuid4().hex,
+                    summary="",
+                    size=len(archive),
+                    **values,
+                )
+            )
+        else:
+            await c.execute(
+                update(sessions)
+                .where(sessions.c.sid == sid)
+                .values(size=sessions.c.size + len(archive), **values)
+            )
+        await c.execute(
+            insert(messages),
+            [
+                dict(sid=sid, archive=dump(a), context=dump(b))
+                for a, b in zip(archive, contexts, strict=True)
+            ],
+        )
 
-    def load_archive(self, session_id: str) -> List[Dict[str, str]]:
-        """读取全量归档（含已被压缩的早期消息），供历史查询展示。
+    async def snapshot(self, sid):
+        self._validate(sid)
+        async with self.engine.connect() as c:
+            row = (await c.execute(select(sessions).where(sessions.c.sid == sid))).first()
+            if not row:
+                return SessionMemory(messages=[], running_summary=""), None, []
+            rows = (
+                await c.execute(
+                    select(messages.c.id, messages.c.context)
+                    .where(messages.c.sid == sid, messages.c.id > row.cursor_id)
+                    .order_by(messages.c.id)
+                )
+            ).all()
+            return (
+                SessionMemory(
+                    messages=[json.loads(m.context) for m in rows], running_summary=row.summary
+                ),
+                row,
+                [m.id for m in rows],
+            )
 
-        该机制上线前的旧会话没有 archive.jsonl，退回 messages.jsonl 现存内容；
-        若旧会话的早期消息已被压缩删除，则无法找回（当时确实没存）。
-        """
-        self._validate(session_id)
-        d = self._dir(session_id)
-        archive = d / "archive.jsonl"
-        source = archive if archive.exists() else d / "messages.jsonl"
-        return self._read_jsonl(source)
+    async def load(self, sid):
+        return (await self.snapshot(sid))[0]
 
-    def append_trace(self, session_id: str, event: Dict[str, Any]) -> None:
-        """追加一条执行轨迹事件（llm_start/searching/sources/...），落盘供历史回放。
+    async def read(self, sid, query):
+        self._validate(sid)
+        async with self.engine.connect() as c:
+            return [json.loads(x) for x in await c.scalars(query)]
 
-        与对话内容（archive/messages）分离：这里只存"决策与检索"轨迹，
-        不含 token（回答原文已由 archive 持久化）。只追加，压缩不影响它。
-        """
-        self._validate(session_id)
-        d = self._dir(session_id)
-        with (d / "trace.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(event, ensure_ascii=False, default=str) + "\n")
+    async def last_images(self, sid):
+        self._validate(sid)
+        async with self.engine.connect() as c:
+            latest = await c.scalar(
+                select(messages.c.archive)
+                .where(messages.c.sid == sid, messages.c.archive.contains('"images":['))
+                .order_by(messages.c.id.desc())
+                .limit(1)
+            )
+            return json.loads(latest).get("images") if latest else None
 
-    def load_trace(self, session_id: str) -> List[Dict[str, Any]]:
-        """读取执行轨迹事件（正序），供前端历史会话回放。文件不存在视为空。"""
-        self._validate(session_id)
-        path = self._dir(session_id) / "trace.jsonl"
-        if not path.exists():
-            return []
-        events: List[Dict[str, Any]] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            line = line.strip()
-            if line:
-                events.append(json.loads(line))
-        return events
+    async def load_archive(self, sid):
+        return await self.read(
+            sid, select(messages.c.archive).where(messages.c.sid == sid).order_by(messages.c.id)
+        )
 
-    def append(
-        self,
-        session_id: str,
-        role: str,
-        content: str,
-        images: Optional[List[str]] = None,
-        window_content: Optional[str] = None,
-    ) -> None:
-        """追加一条消息：archive.jsonl 全量归档 + messages.jsonl 工作窗口（均 O(1)）。
+    async def load_trace(self, sid):
+        return await self.read(
+            sid,
+            select(events.c.payload)
+            .where(
+                events.c.sid == sid,
+                events.c.kind.not_in(["token", "vision_token", "done", "error", "run"]),
+            )
+            .order_by(events.c.stamp, events.c.seq),
+        )
 
-        content 是给人看的历史原文（archive.jsonl）；window_content 是给 LLM 的
-        工作窗口文本（messages.jsonl），缺省时与 content 相同。截图问答两者不同：
-        归档只存用户原文（解析文本是模型产物，不该回显在用户气泡里），而工作窗口
-        需要完整的解析文本 + 追问句提供语境。
+    async def list_sessions(self):
+        async with self.engine.connect() as c:
+            return [
+                dict(
+                    session_id=r.sid,
+                    title=r.title,
+                    message_count=r.size,
+                    last_active_at=datetime.fromtimestamp(r.updated / 1e9).strftime(
+                        "%Y-%m-%d %H:%M"
+                    ),
+                )
+                for r in await c.execute(select(sessions).order_by(sessions.c.updated.desc()))
+            ]
 
-        images 为可选的多模态附件（图片 base64 dataURL）：
-          - archive.jsonl（给人看的历史）保留完整 images 字段，供前端历史回放显示缩略图；
-          - messages.jsonl（给 LLM 的工作窗口）只写文字 + 占位提示，绝不装 base64，
-            避免破坏 token 估算与滚动压缩（压缩逻辑假定 content 是纯文本）。
-        """
-        self._validate(session_id)
-        d = self._dir(session_id)
+    async def delete_session(self, sid):
+        self._validate(sid)
+        async with self.engine.begin() as c:
+            for t in (messages, events, runs, sessions):
+                await c.execute(delete(t).where(t.c.sid == sid))
 
-        archive_record = {"role": role, "content": content}
-        if images:
-            archive_record["images"] = images
-
-        # 工作窗口里的 user 消息：附占位让后续轮次的模型知道上文有截图
-        msg_content = window_content if window_content is not None else content
-        if images:
-            msg_content = f"{msg_content}\n〔本轮附 {len(images)} 张截图〕"
-        msg_record = {"role": role, "content": msg_content}
-
-        with (d / "archive.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(archive_record, ensure_ascii=False) + "\n")
-        with (d / "messages.jsonl").open("a", encoding="utf-8") as f:
-            f.write(json.dumps(msg_record, ensure_ascii=False) + "\n")
-
-    # ---------- 压缩 ----------
-    async def maybe_compress(self, session_id: str) -> None:
-        """超阈值时把最老的一批消息压成摘要，从原文中移除。
-
-        放在每轮回答落库后由 asyncio.create_task 后台调用，不阻塞 SSE。
-        压缩失败（LLM 异常/空输出）时不动文件，下一轮再试，绝不阻断主流程。
-        """
-        self._validate(session_id)
-        mem = self.load(session_id)
+    async def maybe_compress(self, session_id):
+        mem, row, ids = await self.snapshot(session_id)
         if not mem.messages:
             return
 
@@ -179,6 +230,8 @@ class MemoryService:
             and len(remaining) > 2
         ):
             to_compress.append(remaining.pop(0))
+            if len(remaining) > 2 and remaining[0]["role"] == "assistant":
+                to_compress.append(remaining.pop(0))
 
         if not to_compress:
             return
@@ -192,18 +245,29 @@ class MemoryService:
         if not summary:
             return
 
-        # 4) 写回：摘要 append 到 summary.md，messages.jsonl 重写为剩余部分
-        self._append_summary(session_id, summary)
-        self._rewrite_messages(session_id, remaining)
+        async with self.engine.begin() as c:
+            await c.execute(
+                update(sessions)
+                .where(
+                    sessions.c.sid == session_id,
+                    sessions.c.generation == row.generation,
+                    sessions.c.version == row.version,
+                )
+                .values(
+                    summary=summary, cursor_id=ids[len(to_compress) - 1], version=row.version + 1
+                )
+            )
 
     async def _compress_llm(self, transcript: str, existing_summary: str) -> str:
         """调用 LLM 把对话片段压成摘要。复用 stream_chat，非流式收集。"""
         messages: List[Dict[str, str]] = []
         if existing_summary:
-            messages.append({
-                "role": "system",
-                "content": f"已有的历史摘要（供参考，新摘要应延续而非重复其中内容）：\n{existing_summary}",
-            })
+            messages.append(
+                {
+                    "role": "system",
+                    "content": f"已有的历史摘要（供参考，请把仍然有效的内容合并到新的完整摘要中）：\n{existing_summary}",
+                }
+            )
         messages.append({"role": "user", "content": COMPRESS_PROMPT.format(transcript=transcript)})
 
         parts: List[str] = []
@@ -224,83 +288,6 @@ class MemoryService:
             role = "用户" if m["role"] == "user" else "助手"
             lines.append(f"{role}：{m['content']}")
         return "\n\n".join(lines)
-
-    def _append_summary(self, session_id: str, summary: str) -> None:
-        """把新摘要作为一段追加到 summary.md，带时间戳便于 diff 看演变。"""
-        sf = self._dir(session_id) / "summary.md"
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        block = f"## 摘要更新 {timestamp}\n\n{summary}\n"
-        exists = sf.exists()
-        with sf.open("a", encoding="utf-8") as f:
-            if exists:
-                f.write("\n")  # 段间空行
-            f.write(block)
-
-    def _rewrite_messages(self, session_id: str, remaining: List[Dict[str, str]]) -> None:
-        """压缩后重写 messages.jsonl，只保留窗口内的近轮原文。"""
-        mf = self._dir(session_id) / "messages.jsonl"
-        lines = [json.dumps(m, ensure_ascii=False) for m in remaining]
-        mf.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-
-    # ---------- 会话列表 / 删除 ----------
-    def list_sessions(self) -> List[Dict[str, str]]:
-        """列出所有会话，按最后活跃时间倒序。
-
-        每个会话返回：session_id / title（首条用户问题前 30 字）/
-        message_count / last_active_at（messages.jsonl 的 mtime）。
-        没有用户消息的会话标题为"新会话"。
-        标题与计数读全量归档（优先 archive.jsonl），压缩不影响它们。
-        """
-        sessions_dir = settings.sessions_dir
-        if not sessions_dir.exists():
-            return []
-
-        sessions: List[Dict[str, str]] = []
-        for d in sorted(sessions_dir.iterdir()):
-            if not d.is_dir():
-                continue
-            session_id = d.name
-            # 非法目录名直接跳过（防御性，正常情况下 mkdir 前已校验）
-            if not _SESSION_ID_RE.match(session_id):
-                continue
-
-            # 标题/计数读全量：新会话读 archive.jsonl，旧会话退回 messages.jsonl
-            active_file = d / "archive.jsonl"
-            if not active_file.exists():
-                active_file = d / "messages.jsonl"
-            messages = self._read_jsonl(active_file)
-
-            # 标题：取第一条用户消息前 30 字（纯贴图提问 content 为空，用占位名）
-            title = "新会话"
-            for m in messages:
-                if m.get("role") == "user":
-                    title = m["content"][:30] or "截图提问"
-                    break
-
-            last_active = (
-                datetime.fromtimestamp(active_file.stat().st_mtime).strftime("%Y-%m-%d %H:%M")
-                if active_file.exists()
-                else ""
-            )
-            sessions.append(
-                {
-                    "session_id": session_id,
-                    "title": title,
-                    "message_count": len(messages),
-                    "last_active_at": last_active,
-                }
-            )
-
-        # 按 last_active_at 倒序，新的在前
-        sessions.sort(key=lambda s: s["last_active_at"], reverse=True)
-        return sessions
-
-    def delete_session(self, session_id: str) -> None:
-        """删除整个会话目录（messages.jsonl + summary.md 一并清除）。"""
-        self._validate(session_id)
-        d = settings.sessions_dir / session_id
-        if d.exists():
-            shutil.rmtree(d)
 
 
 @lru_cache
