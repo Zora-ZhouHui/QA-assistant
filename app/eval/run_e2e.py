@@ -54,7 +54,7 @@ async def evaluate(client, record, query, judge=grade):
                     continue
                 event = json.loads(line[5:])
                 kind = event["type"]
-                if kind in {"guard", "search_failed", "evidence", "policy", "kb_searching"}:
+                if kind in {"guard", "search_failed", "evidence", "policy", "kb_searching", "retrieval_quality", "verification"}:
                     row["trace"].append(event)
                 if kind == "error":
                     row["error"] = event.get("code", "server_error")

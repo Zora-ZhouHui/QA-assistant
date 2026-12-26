@@ -1,14 +1,5 @@
-"""跨层数据契约（依赖倒置的"中间层"）。
+"""编排节点与记忆服务共享的纯数据结构。"""
 
-为什么单独放在 core/ 而不是 services/：
-  这些数据形状同时被"编排层(agent)"和"业务服务层(services)"使用，
-  但两者之间不应互相依赖。把它放在下层的 core 后：
-    agent   → core.contracts   （上层依赖下层契约）
-    services → core.contracts  （服务层实现契约）
-  两个方向都只向下，编排层不再反向 import 任何 services 具体实现。
-
-这里只放"纯数据形状"，不含行为——实现仍在各自的 services 模块。
-"""
 from dataclasses import dataclass, field
 from typing import Dict, List
 

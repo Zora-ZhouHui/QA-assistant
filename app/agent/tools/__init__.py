@@ -17,7 +17,7 @@ TOOL_EXECUTORS: Dict[str, Callable[[str], Awaitable[Dict[str, Any]]]] = {
 
 
 def get_tools(
-    web_search_enabled: bool = True,
+    web_search_enabled: bool = False,
     include_vision_lookup: bool = False,
 ) -> List[Dict[str, Any]]:
     """返回当前可用的工具 schema 列表（OpenAI function calling 标准格式）。

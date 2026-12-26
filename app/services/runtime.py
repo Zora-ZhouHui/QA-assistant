@@ -5,6 +5,8 @@ import hashlib
 import json
 import logging
 import uuid
+from collections import deque
+from contextlib import aclosing
 
 from fastapi import HTTPException
 from fastapi.responses import StreamingResponse
@@ -13,19 +15,24 @@ from sqlalchemy import func, insert, select, update
 from app.config import settings
 from app.core.budget import RunBudget, current_budget
 from app.services.database import dump, events, runs, stamp
+from app.services.graph_store import clear_graph
 from app.services.memory import get_memory_service
 
 log = logging.getLogger("roma.runtime")
 
 
 class Run:
-    def __init__(self, row):
+    def __init__(self, row, resuming=False):
+        self.resuming = resuming
         self.save_lock = asyncio.Lock()
         self.id = row["rid"]
         self.sid = row["sid"]
         self.seq = row["seq"]
         self.state = json.loads(row["checkpoint"] or "{}")
         self.pending = []
+        # Bounded cache of committed events only. Late subscribers fall back to SQL.
+        self.tail = deque(maxlen=128)
+        self.committed = self.seq
         self.last = 0
         self.turn = None
         self.changed = asyncio.Event()
@@ -79,10 +86,14 @@ class Run:
                 values.update(input_json=None, checkpoint=None)
         mem = get_memory_service()
         async with mem.engine.begin() as c:
+            if "checkpoint" in values:
+                await clear_graph(c, [self.id])
             if status == "completed":
                 await mem.append_rows(c, self.sid, *self.turn)
             await c.execute(insert(events), self.pending)
             await c.execute(update(runs).where(runs.c.rid == self.id).values(**values))
+        self.tail.extend((e["seq"], e["payload"]) for e in self.pending)
+        self.committed = self.seq
         self.finished = bool(status)
         self.pending.clear()
         self.changed.set()
@@ -109,11 +120,29 @@ class Manager:
         await asyncio.gather(*tasks, return_exceptions=True)
         self.lock = asyncio.Lock()
 
+    async def join_terminal(self, sid):
+        # SSE may deliver the terminal commit before the producer finalizes its
+        # generator. Only join an already committed turn, never queue behind inference.
+        active = self.active.get(sid)
+        if active and self.live[active[0]].finished:
+            task = active[1]
+            if not task.done():
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            # A completed task may still have its done callback queued.
+            self.release(sid, task)
+
     async def delete(self, sid):
         async with self.lock:
+            await self.join_terminal(sid)
             if sid in self.active:
                 raise HTTPException(409, "会话执行中")
             await get_memory_service().delete_session(sid)
+
+    def check_capacity(self, sid):
+        if sid in self.active:
+            raise HTTPException(409, "当前会话正在回答，请稍后重试")
+        if len(self.active) >= settings.max_runs:
+            raise HTTPException(429, "服务繁忙", headers={"Retry-After": "2"})
 
     async def start(self, req, generate, resume=False):
         sid = req.session_id
@@ -121,16 +150,34 @@ class Manager:
             get_memory_service()._validate(sid)
         except ValueError:
             raise HTTPException(400, "非法会话标识")
+        keyed = bool(req.request_id) or resume
         data = req.model_dump(exclude={"request_id"})
-        digest = hashlib.sha256(dump(data).encode()).hexdigest()
+        encoded = dump(data)
+        digest = hashlib.sha256(encoded.encode()).hexdigest()
         request_id = req.request_id or uuid.uuid4().hex
         async with self.lock:
+            await self.join_terminal(sid)
+            if not keyed:
+                self.check_capacity(sid)
             async with self.db.begin() as c:
-                row = (
-                    (await c.execute(select(runs).where(runs.c.request_id == request_id)))
-                    .mappings()
-                    .first()
-                )
+                row = None
+                if keyed:
+                    # Replays do not need the potentially large base64 input.
+                    columns = [
+                        runs.c.sid,
+                        runs.c.rid,
+                        runs.c.digest,
+                        runs.c.status,
+                        runs.c.seq,
+                        runs.c.created,
+                    ]
+                    if resume:
+                        columns.append(runs.c.checkpoint)
+                    row = (
+                        (await c.execute(select(*columns).where(runs.c.request_id == request_id)))
+                        .mappings()
+                        .first()
+                    )
                 if row:
                     if row["digest"] != digest or row["sid"] != sid:
                         raise HTTPException(409, "请求标识已用于不同输入")
@@ -149,16 +196,24 @@ class Manager:
                         raise HTTPException(409, "会话已有更新的请求")
                 elif resume:
                     raise HTTPException(404)
-                if sid in self.active:
-                    raise HTTPException(409, "当前会话正在回答，请稍后重试")
-                if len(self.active) >= settings.max_runs:
-                    raise HTTPException(429, "服务繁忙", headers={"Retry-After": "2"})
+                if keyed:
+                    self.check_capacity(sid)
                 config = [
+                    "langgraph-v3",
+                    settings.semantic_routing,
+                    settings.route_min_overlap,
+                    settings.route_min_score,
+                    settings.route_high_score,
+                    settings.route_min_gap,
+                    settings.rerank_enabled,
+                    settings.answer_mode,
                     settings.agent_policy,
+                    settings.web_search_allowed,
                     settings.query_rewrite,
                     settings.evidence_check,
                     settings.retrieval_mode,
                     settings.max_tool_calls,
+                    settings.max_consecutive_empty,
                     settings.search_max_rounds,
                     settings.llm_model,
                     settings.embedding_model,
@@ -170,7 +225,7 @@ class Manager:
                 ]
                 if row:
                     if json.loads(row["checkpoint"] or "{}").get("config") != config:
-                        raise HTTPException(409, "配置变化，请新建请求")
+                        raise HTTPException(409, "执行图版本或配置变化，请新建请求")
                     await c.execute(
                         update(runs).where(runs.c.rid == row["rid"]).values(status="running")
                     )
@@ -181,13 +236,13 @@ class Manager:
                         request_id=request_id,
                         digest=digest,
                         status="running",
-                        input_json=dump(data),
+                        input_json=encoded,
                         checkpoint=dump({"config": config}),
                         seq=0,
                         created=stamp(),
                     )
                     await c.execute(insert(runs).values(**row))
-            run = Run(row)
+            run = Run(row, resume)
             task = asyncio.create_task(self.produce(run, req, generate, resume))
             self.live[run.id] = run
             self.active[sid] = (run.id, task)
@@ -198,8 +253,8 @@ class Manager:
         if self.active.get(sid, (None, None))[1] is task:
             rid, _ = self.active.pop(sid)
             self.live.pop(rid).changed.set()
-        if not task.cancelled() and task.exception():
-            log.error("run persistence failed", exc_info=task.exception())
+            if not task.cancelled() and task.exception():
+                log.error("run persistence failed", exc_info=task.exception())
 
     async def produce(self, run, req, generate, resume):
         budget = RunBudget(run)
@@ -207,8 +262,11 @@ class Manager:
         run.started.set()
         try:
             await run.emit(dict(type="run", resumed=resume))
-            async with asyncio.timeout(settings.run_timeout_seconds):
-                async for evt in generate(req, run):
+            async with (
+                asyncio.timeout(settings.run_timeout_seconds),
+                aclosing(generate(req, run)) as stream,
+            ):
+                async for evt in stream:
                     if evt["type"] in ("done", "error"):
                         if budget.reason:
                             evt = dict(type="error", code="budget_exceeded", message=budget.reason)
@@ -272,6 +330,23 @@ class Manager:
             while True:
                 live = self.live.get(rid)
                 changed = live.changed if live else None
+                if live and (
+                    cursor == live.committed
+                    or (live.tail and live.tail[0][0] <= cursor + 1 <= live.committed)
+                ):
+                    # Snapshot before yielding. A slow client never holds up the writer.
+                    batch = [item for item in live.tail if item[0] > cursor]
+                    for cursor, payload in batch:
+                        yield f"id: {cursor}\ndata: {payload}\n\n"
+                    if live.finished and cursor == live.committed:
+                        return
+                    if cursor < live.committed:
+                        continue
+                    try:
+                        await asyncio.wait_for(changed.wait(), 10)
+                    except TimeoutError:
+                        yield ": heartbeat\n\n"
+                    continue
                 async with self.db.connect() as c:
                     row = (
                         await c.execute(select(runs.c.status, runs.c.seq).where(runs.c.rid == rid))
@@ -305,7 +380,7 @@ class Manager:
                             + "\n\n"
                         )
                     return
-                if len(page) < 128:
+                if len(page) < 128 and cursor >= row.seq:
                     if not changed:
                         return
                     try:

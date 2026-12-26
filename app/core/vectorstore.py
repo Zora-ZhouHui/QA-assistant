@@ -48,34 +48,34 @@ class VectorStore:
         换模型后旧向量维度/语义空间都变，必须整表清空重算；
         不能沿用旧 id 直接 add（Chroma 同 id 重复写入会冲突）。
         """
+        from chromadb.errors import NotFoundError
+
         names = names or (self.DOCS_COLLECTION, self.FAQ_COLLECTION)
         client = self._ensure_client()
         for name in names:
             try:
                 client.delete_collection(name)
-            except Exception as e:
-                print(f"reset {name} failed: {e}")
+            except NotFoundError:
+                pass
             self._collections.pop(name, None)
 
     # ---------- docs：长文档切片 ----------
-    def add(
-        self,
-        doc_id: str,
-        chunks: List[str],
-        embeddings: List[List[float]],
-        source: str,
-    ) -> None:
-        """把一篇文档的所有切片写入 docs collection。"""
+    def upsert_document(self, doc_id, chunks, embeddings, source):
+        """Prepare new vectors first, then prune only obsolete tail IDs after the upsert."""
         col = self._get_collection(self.DOCS_COLLECTION)
-        print(f"add doc {doc_id} {len(chunks)} chunks")
-        col.add(
-            ids=[f"{doc_id}:{i}" for i in range(len(chunks))],
+        ids = [f"{doc_id}:{i}" for i in range(len(chunks))]
+        previous = col.get(where={"doc_id": doc_id}, include=[])["ids"]
+        col.upsert(
+            ids=ids,
             documents=chunks,
             embeddings=embeddings,
             metadatas=[
                 {"doc_id": doc_id, "source": source, "chunk_index": i} for i in range(len(chunks))
             ],
         )
+        obsolete = set(previous).difference(ids)
+        if obsolete:
+            col.delete(ids=sorted(obsolete))
 
     def count(self) -> int:
         """返回 docs collection 中的切片总数（启动时用来判断库是否被清空过）。"""
@@ -93,37 +93,6 @@ class VectorStore:
         col.delete(where={"doc_id": doc_id})
 
     # ---------- faq：一问一答 ----------
-    def add_faq(
-        self,
-        faq_id: str,
-        question: str,
-        answer: str,
-        source_url: str,
-        section: str,
-        question_embedding: List[float],
-    ) -> None:
-        """把一条 FAQ 写入 faq collection。
-
-        注意：只有 question 端的向量（question_embedding），answer 不向量化，
-        仅作为 metadata 存储，检索后拼回 text 给 LLM 看。
-        """
-        col = self._get_collection(self.FAQ_COLLECTION)
-        col.add(
-            ids=[faq_id],
-            # documents 是检索后返回给上游的正文，Q&A 拼一起方便 LLM 引用
-            documents=[f"问：{question}\n答：{answer}"],
-            embeddings=[question_embedding],
-            metadatas=[
-                {
-                    "faq_id": faq_id,
-                    "question": question,
-                    "answer": answer,
-                    "source_url": source_url,
-                    "section": section,
-                }
-            ],
-        )
-
     def upsert_faq_batch(self, records, vectors):
         self._get_collection(self.FAQ_COLLECTION).upsert(
             ids=[r.faq_id for r in records],
@@ -162,31 +131,16 @@ class VectorStore:
         col.delete(ids=[faq_id])
 
     # ---------- 综合检索 ----------
-    def query_all(self, embedding: List[float], top_k: int) -> List[Dict[str, Any]]:
-        """并行查 docs 和 faq，按 cosine 相似度全局排序后返回 top_k 条。
-
-        每个表各查 top_k * 2，保证合并后有足够候选池；cosine 分数 0~1 跨表可比，
-        直接合并降序取前 top_k。每条结果带 collection 字段区分来源。
-        """
-        # faq 表可能为空（首次启动还没爬），Chroma 对空集合 query 会抛错或返回空，
-        # 用 try 兜住，让 docs 检索不受影响
-        docs_items: List[Dict[str, Any]] = []
-        faq_items: List[Dict[str, Any]] = []
-        pool_k = max(top_k * 2, top_k)
-
-        try:
-            docs_items = self.query(embedding, pool_k)
-        except Exception as e:
-            print(f"query docs failed: {e}")
-
-        try:
-            faq_items = self.query_faq(embedding, pool_k)
-        except Exception as e:
-            print(f"query faq failed: {e}")
-
-        merged = docs_items + faq_items
-        merged.sort(key=lambda x: x["score"], reverse=True)
-        return merged[:top_k]
+    def query_all(self, embedding, top_k, collections=None):
+        """Online and offline dense queries share ranking and propagate storage failures."""
+        groups = ("docs", "faq") if collections is None else collections
+        rows = []
+        if "docs" in groups:
+            rows.extend(self.query(embedding, top_k))
+        if "faq" in groups:
+            rows.extend(self.query_faq(embedding, top_k))
+        rows.sort(key=lambda item: item["score"], reverse=True)
+        return rows[:top_k]
 
     # ---------- 全量读取：供稀疏检索（BM25）建索引 ----------
     def iter_all(self) -> List[Dict[str, Any]]:
@@ -200,11 +154,7 @@ class VectorStore:
         items: List[Dict[str, Any]] = []
         for name in (self.DOCS_COLLECTION, self.FAQ_COLLECTION):
             col = self._get_collection(name)
-            try:
-                res = col.get(include=["documents", "metadatas"])
-            except Exception as e:
-                print(f"iter_all {name} failed: {e}")
-                continue
+            res = col.get(include=["documents", "metadatas"])
             docs = res.get("documents") or []
             metas = res.get("metadatas") or []
             for doc, meta in zip(docs, metas):

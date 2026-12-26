@@ -3,13 +3,13 @@
 与 web_search 同构：schema + 异步执行入口。
 执行委托给 services/rag 层（RAGService.search），本文件不关心 embedding/向量库细节。
 
-返回约定（供 loop.py 统一处理）：
-  kb_results 非空 → loop 给结果接续编号后回灌模型 + 推送前端（sources 事件）；
+返回约定（供 dispatch.py 统一处理）：
+  kb_results 非空 → merge 节点给结果接续编号后回灌模型 + 推送前端（sources 事件）；
   kb_results 为空 → output 文本（错误/空结果说明）直接回灌给模型降级。
 """
-import json
 from typing import Any, Dict
 
+from app.agent.state import tool_query
 from app.config import settings
 from app.services.rag import get_rag_service
 
@@ -35,10 +35,7 @@ KB_SEARCH_SCHEMA = {
 
 
 async def run_kb_search(arguments: str, *, top_k: int | None = None) -> Dict[str, Any]:
-    try:
-        query = str(json.loads(arguments or "{}").get("query") or "").strip()
-    except json.JSONDecodeError:
-        query = ""
+    query = tool_query(arguments)
     if not query:
         return {"output": "错误：缺少有效的检索词 query。", "kb_results": []}
 

@@ -15,7 +15,7 @@ import argparse
 import asyncio
 import json
 from pathlib import Path
-from typing import List, Dict
+from typing import Dict, List
 
 from app.config import settings
 from app.core.llm import get_llm_client

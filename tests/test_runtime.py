@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest.mock import AsyncMock, patch
 
 import httpx
+from sqlalchemy import select
 from test_reliability import Script, call
 
 from app.agent.loop import AgentService
@@ -17,9 +18,12 @@ from app.api.routes_chat import ChatRequest, generate
 from app.config import settings
 from app.core.capacity import retrieve_cpu
 from app.main import app
+from app.services.graph_store import checkpoints, graph_writes
 from app.services.memory import get_memory_service
 from app.services.retrieval.pipeline import confident
 from app.services.runtime import manager
+
+PNG = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 
 
 def parse(response):
@@ -185,6 +189,8 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(confident([{"score": 0.88}, {"score": 0.86}]))
 
     async def test_partial_batch_resume(self):
+        # A greeting now bypasses search entirely. Exercise model-planned fan-out.
+        self.req.question = "请查两个相关概念"
         seen = []
 
         async def kb(args, **kwargs):
@@ -207,9 +213,14 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             rid = stream.headers["X-Run-ID"]
             async with asyncio.timeout(5):
                 while True:
-                    snapshot = json.loads((await manager.lookup(rid))["checkpoint"])
-                    results = snapshot.get("agent", {}).get("results")
-                    if results and results[0]:
+                    # Wait for a durable LangGraph task output, not just a tool return.
+                    async with self.mem.engine.connect() as conn:
+                        saved = await conn.scalar(
+                            select(graph_writes.c.task).where(
+                                graph_writes.c.rid == rid, graph_writes.c.channel == "results"
+                            )
+                        )
+                    if saved:
                         break
                     await asyncio.sleep(0.02)
             await manager.close()
@@ -221,14 +232,254 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(seen, ["fast", "slow", "slow"])
             sources = [e["documents"][0]["index"] for e in parse(resumed) if e["type"] == "sources"]
             self.assertEqual(sources, [1, 2])
+            async with self.mem.engine.connect() as conn:
+                for table in (checkpoints, graph_writes):
+                    self.assertIsNone(
+                        await conn.scalar(select(table.c.rid).where(table.c.rid == rid))
+                    )
+
+    async def test_cancel_active_graph(self):
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        class Slow:
+            async def stream_chat_with_tools(self, messages, tools):
+                started.set()
+                try:
+                    yield dict(type="token", content="incomplete")
+                    await asyncio.sleep(60)
+                finally:
+                    stopped.set()
+
+        with patch("app.agent.loop.get_llm_client", return_value=Slow()):
+            response = await manager.start(self.req, generate)
+            rid = response.headers["X-Run-ID"]
+            await asyncio.wait_for(started.wait(), 5)
+            self.assertEqual((await manager.cancel(rid))["status"], "cancelled")
+            self.assertTrue(stopped.is_set())
+        async with self.mem.engine.connect() as conn:
+            for table in (checkpoints, graph_writes):
+                self.assertIsNone(await conn.scalar(select(table.c.rid).where(table.c.rid == rid)))
+        self.assertEqual(len(await self.mem.load_archive(self.sid)), 1)
+
+    async def test_graph_budget_across_resume(self):
+        from app.core.budget import current_budget
+
+        class Metered:
+            async def stream_chat_with_tools(self, messages, tools):
+                budget = current_budget.get()
+                await budget.reserve("mock")
+                await budget.settle(
+                    "mock", dict(prompt_tokens=1, completion_tokens=1, total_tokens=2)
+                )
+                yield dict(type="token", content="partial")
+                raise RuntimeError("failed stream")
+
+        with (
+            patch.object(settings, "run_model_calls", 1),
+            patch("app.agent.loop.get_llm_client", return_value=Metered()),
+        ):
+            r = await self.client.post("/api/chat", json=self.req.model_dump())
+            self.assertEqual(parse(r)[-1]["budget"]["calls"], 1)
+            rid = r.headers["X-Run-ID"]
+            r = await self.client.post(f"/api/runs/{rid}/resume")
+            self.assertEqual(parse(r)[-1]["code"], "budget_exceeded")
+            self.assertFalse(any(e["type"] == "token" for e in parse(r)))
+
+    async def test_vision_resume(self):
+        seen = []
+
+        class Parser:
+            last_usage = dict(total_tokens=7, model="vision")
+            cache_hit = False
+
+            async def stream_parse(self, images, scene, note):
+                seen.append(scene)
+                yield "仅根据知识库回答："
+                yield "401"
+
+        body = dict(self.req.model_dump(), images=[PNG], scene="console_error")
+        with (
+            patch("app.agent.visual.get_vision_parser", return_value=Parser()),
+            patch.dict(
+                TOOL_EXECUTORS, kb_search=AsyncMock(side_effect=AssertionError("unauthorized"))
+            ),
+        ):
+            with patch("app.agent.loop.get_llm_client", return_value=Script()):
+                r = await self.client.post("/api/chat", json=body)
+            rid = r.headers["X-Run-ID"]
+            self.assertEqual(parse(r)[-1]["type"], "error")
+            with patch("app.agent.loop.get_llm_client", return_value=Script("answer")):
+                r = await self.client.post(f"/api/runs/{rid}/resume")
+            events = parse(r)
+            self.assertEqual(events[-1]["type"], "done", events)
+            self.assertEqual(events[-1]["usage"]["total_tokens"], 10)
+            self.assertEqual(seen, ["console_error"])
+            self.assertEqual(sum(e["type"] == "vision_done" for e in events), 1)
+            self.assertFalse(any(e["type"] == "kb_searching" for e in events))
+            self.assertNotIn("base64", str((await self.mem.load(self.sid)).messages))
+
+    async def test_design_skips_text_model(self):
+        class Parser:
+            last_usage = None
+            cache_hit = True
+
+            async def stream_parse(self, images, scene, note):
+                yield "两个按钮间距不同"
+
+        with (
+            patch("app.agent.visual.get_vision_parser", return_value=Parser()),
+            patch("app.agent.loop.get_llm_client", return_value=Script()),
+        ):
+            r = await self.client.post(
+                "/api/chat",
+                json=dict(
+                    self.req.model_dump(),
+                    images=[PNG] * 2,
+                    scene="design_compare",
+                ),
+            )
+        events = parse(r)
+        self.assertEqual(events[-1]["type"], "done", events)
+        self.assertFalse(any(e["type"] in ("policy", "llm_start") for e in events))
+        self.assertEqual(
+            [e["content"] for e in events if e["type"] == "token"], ["两个按钮间距不同"]
+        )
+
+    async def test_failed_graph_cleanup_and_version_guard(self):
+        with patch("app.agent.loop.get_llm_client", return_value=Script()):
+            r = await self.client.post("/api/chat", json=self.req.model_dump())
+        rid = r.headers["X-Run-ID"]
+        async with self.mem.engine.connect() as conn:
+            self.assertEqual(
+                await conn.scalar(select(checkpoints.c.rid).where(checkpoints.c.rid == rid)), rid
+            )
+        with patch.object(settings, "run_model_calls", 99):
+            self.assertEqual((await self.client.post(f"/api/runs/{rid}/resume")).status_code, 409)
+        await manager.delete(self.sid)
+        async with self.mem.engine.connect() as conn:
+            for table in (checkpoints, graph_writes):
+                self.assertIsNone(await conn.scalar(select(table.c.rid).where(table.c.rid == rid)))
 
     async def test_images_do_not_enter_context(self):
-        archive = [dict(role="user", content="图片", images=["data:image/png;base64,AA"])]
+        archive = [dict(role="user", content="图片", images=[PNG])]
         ctx = [dict(role="user", content="ocr")]
         async with self.mem.engine.begin() as c:
             await self.mem.append_rows(c, self.sid, archive, ctx)
         self.assertEqual(await self.mem.last_images(self.sid), archive[0]["images"])
         self.assertEqual((await self.mem.load(self.sid)).messages[-1], ctx[0])
+
+    async def test_resume_inside_verification_never_streams_draft(self):
+        from test_verification import BAD, CLAIM, ENOUGH, GOOD, WRONG
+
+        kb = AsyncMock(return_value=dict(kb_results=[dict(id="x", text="上限为三次。")]))
+        entered = asyncio.Event()
+
+        async def pause(*_):
+            entered.set()
+            await asyncio.sleep(45)
+
+        self.req.force_verify = True
+        self.req.question = "上限是多少？"
+        with patch.dict(TOOL_EXECUTORS, kb_search=kb):
+            with (
+                patch("app.agent.loop.get_llm_client", return_value=Script(ENOUGH, WRONG)),
+                patch("app.agent.flow.verify_claims", side_effect=pause),
+            ):
+                response = await manager.start(self.req, generate)
+                rid = response.headers["X-Run-ID"]
+                await asyncio.wait_for(entered.wait(), 5)
+                await manager.close()
+                self.assertEqual((await manager.lookup(rid))["status"], "interrupted")
+            await self.mem.engine.dispose()
+            await self.mem.open()
+            with patch("app.agent.loop.get_llm_client", return_value=Script(BAD, CLAIM, GOOD)):
+                resumed = await self.client.post(f"/api/runs/{rid}/resume")
+            events = parse(resumed)
+            self.assertEqual(events[-1]["type"], "done", resumed.text)
+            all_events = (await self.client.get(f"/api/runs/{rid}/events")).text
+            self.assertNotIn(WRONG, all_events)
+            self.assertEqual([e["content"] for e in events if e["type"] == "token"], [CLAIM])
+            self.assertEqual((await self.mem.load_archive(self.sid))[-1]["content"], CLAIM)
+            self.assertEqual(events[-1]["usage"]["total_tokens"], 15)
+            kb.assert_awaited_once()
+
+    async def test_no_release_when_verification_budget_runs_out(self):
+        from test_verification import ENOUGH, WRONG
+
+        from app.core.budget import current_budget
+
+        class Metered(Script):
+            async def stream_chat_with_tools(self, messages, tools):
+                meter = current_budget.get()
+                await meter.reserve("test")
+                async for event in super().stream_chat_with_tools(messages, tools):
+                    yield event
+                await meter.settle("test", dict(prompt_tokens=1, completion_tokens=2))
+
+        kb = AsyncMock(return_value=dict(kb_results=[dict(id="x", text="上限为三次。")]))
+        with (
+            patch.dict(TOOL_EXECUTORS, kb_search=kb),
+            patch.object(settings, "run_model_calls", 2),
+            patch("app.agent.loop.get_llm_client", return_value=Metered(ENOUGH, WRONG)),
+        ):
+            r = await self.client.post(
+                "/api/chat",
+                json=dict(session_id=self.sid, question="上限是多少？", force_verify=True),
+            )
+        self.assertEqual(parse(r)[-1]["code"], "budget_exceeded")
+        self.assertNotIn(WRONG, r.text)
+        self.assertEqual(len(await self.mem.load_archive(self.sid)), 1)
+
+    async def test_followup_immediately_after_done(self):
+        for i in range(3):
+            with patch("app.agent.loop.get_llm_client", return_value=Script("ok")):
+                r = await self.client.post(
+                    "/api/chat", json=dict(session_id=self.sid, question=f"q{i}")
+                )
+                self.assertEqual(r.status_code, 200)
+                self.assertEqual(parse(r)[-1]["type"], "done")
+        self.assertEqual(len(await self.mem.load_archive(self.sid)), 7)
+
+    async def test_invalid_request_never_creates_run(self):
+        for extra in [
+            dict(question="  "),
+            dict(images=["bad"], scene="console_error"),
+            dict(images=["data:image/png;base64,???"], scene="console_error"),
+            dict(images=[PNG], scene="unknown"),
+            dict(images=[PNG], scene="design_compare"),
+            dict(images=["data:image/png;base64,AA=="], scene="console_error"),
+        ]:
+            response = await self.client.post("/api/chat", json={**self.req.model_dump(), **extra})
+            self.assertEqual(response.status_code, 422)
+            self.assertNotIn("x-run-id", response.headers)
+        self.assertFalse(manager.active)
+
+    async def test_slow_stream_backfills_without_duplicates(self):
+        unblock, filled = asyncio.Event(), asyncio.Event()
+
+        async def mock(req, run):
+            for n in range(152):
+                yield dict(type="token", content=str(n))
+            yield dict(type="guard", message="flushed")
+            filled.set()
+            await unblock.wait()
+            run.turn = ([dict(role="assistant", content="ok")],) * 2
+            yield dict(type="done")
+
+        response = await manager.start(self.req, mock)
+        it = response.body_iterator
+
+        def seq(frame):
+            return int(frame.splitlines()[0].split(":")[1])
+
+        received = [seq(await anext(it))]
+        await asyncio.wait_for(filled.wait(), 5)
+        rid = response.headers["X-Run-ID"]
+        self.assertEqual(len(manager.live[rid].tail), 128)
+        received.append(seq(await anext(it)))
+        unblock.set()
+        received.extend([seq(s) async for s in it])
+        self.assertEqual(received, list(range(1, 156)))
 
     async def test_stream_reconnect_while_running(self):
         ready = asyncio.Event()

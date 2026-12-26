@@ -8,10 +8,10 @@
 由 loop.py 在每次请求时按会话动态注册（见 run_stream 的 session_id 参数）。
 """
 
-import json
 import logging
-from typing import Any, Awaitable, Callable, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List
 
+from app.agent.state import tool_query
 from app.services.memory import get_memory_service
 from app.services.vision import LOOKUP_MAX_CHARS, get_vision_parser
 
@@ -40,24 +40,15 @@ VISION_LOOKUP_SCHEMA = {
 }
 
 
-async def find_session_images(session_id: str) -> Optional[List[str]]:
-    """从会话归档中找最近一次带图片的用户消息，返回其图片列表；没有则 None。"""
-    try:
-        return await get_memory_service().last_images(session_id)
-    except ValueError:
-        return None
-
-
 def make_executor(session_id: str) -> Callable[[str], Awaitable[Dict[str, Any]]]:
     """生成绑定本会话的 vision_lookup 执行函数（签名与全局工具执行函数一致）。"""
 
     async def run(arguments: str) -> Dict[str, Any]:
-        try:
-            query = str(json.loads(arguments or "{}").get("query") or "").strip()
-        except json.JSONDecodeError:
-            query = ""
+        query = tool_query(arguments)
 
-        images = await find_session_images(session_id)
+        if not query:
+            return {"output":"缺少有效的图片追问"}
+        images = await get_memory_service().last_images(session_id)
         if not images:
             return {"output": "本会话没有找到此前上传的截图，无法重看。"}
 

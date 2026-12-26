@@ -31,7 +31,9 @@ async def wave(client, n):
     async def request():
         t = time.monotonic()
         sid = uuid.uuid4().hex
-        payload = dict(session_id=sid, question=sid, web_search_enabled=False)
+        payload = dict(
+            session_id=sid, request_id=uuid.uuid4().hex, question=sid, web_search_enabled=False
+        )
         async with client.stream("POST", "/api/chat", json=payload) as r:
             if r.status_code == 429:
                 return "rejected", 0, 0

@@ -24,6 +24,7 @@ from app.services.database import (
     sessions,
     stamp,
 )
+from app.services.graph_store import clear_graph
 
 # session_id 白名单：只允许字母数字/_/-，长度 8-128。
 # UUID 满足此格式；这同时防住路径穿越（../ 等）。
@@ -165,15 +166,17 @@ class MemoryService:
         async with self.engine.connect() as c:
             return [json.loads(x) for x in await c.scalars(query)]
 
-    async def last_images(self, sid):
+    async def last_images(self, sid, *, exists_only=False):
         self._validate(sid)
         async with self.engine.connect() as c:
             latest = await c.scalar(
-                select(messages.c.archive)
+                select(messages.c.id if exists_only else messages.c.archive)
                 .where(messages.c.sid == sid, messages.c.archive.contains('"images":['))
                 .order_by(messages.c.id.desc())
                 .limit(1)
             )
+            if exists_only:
+                return latest is not None
             return json.loads(latest).get("images") if latest else None
 
     async def load_archive(self, sid):
@@ -209,6 +212,7 @@ class MemoryService:
     async def delete_session(self, sid):
         self._validate(sid)
         async with self.engine.begin() as c:
+            await clear_graph(c, select(runs.c.rid).where(runs.c.sid == sid))
             for t in (messages, events, runs, sessions):
                 await c.execute(delete(t).where(t.c.sid == sid))
 
@@ -264,7 +268,7 @@ class MemoryService:
         if existing_summary:
             messages.append(
                 {
-                    "role": "system",
+                    "role": "user",
                     "content": f"已有的历史摘要（供参考，请把仍然有效的内容合并到新的完整摘要中）：\n{existing_summary}",
                 }
             )

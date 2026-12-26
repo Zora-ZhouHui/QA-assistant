@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from typing import Dict, Literal
 
-from pydantic import Field, PositiveInt
+from pydantic import Field, PositiveInt, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -83,6 +83,19 @@ class Settings(BaseSettings):
         "dense"  # dense | hybrid | bm25 (仅 FAQ)
     )
     agent_policy: bool = True
+    semantic_routing: bool = True
+    route_min_overlap: float = Field(0.35, ge=0, le=1)
+    route_min_score: float = Field(0.56, ge=0, le=1)
+    route_high_score: float = Field(0.64, ge=0, le=1)
+    route_min_gap: float = Field(0.02, ge=0, le=2)
+    answer_mode: Literal["auto", "fast", "strict"] = "auto"
+
+    @model_validator(mode="after")
+    def ordered_thresholds(self):
+        if self.route_high_score <= self.route_min_score:
+            raise ValueError("ROUTE_HIGH_SCORE must exceed ROUTE_MIN_SCORE")
+        return self
+
     query_rewrite: bool = True
     evidence_check: bool = True
     max_tool_calls: int = 6
@@ -105,7 +118,8 @@ class Settings(BaseSettings):
     search_timeout: float = 15.0  # 搜索请求超时（秒）
     search_max_rounds: int = 3  # 单次问答最多几轮工具调用（最后安全网，硬上限）
     max_consecutive_empty: int = 2  # 连续几次检索为空/失败即熔断，提前收回工具
-    web_search_default: bool = True  # 前端联网开关的默认值
+    web_search_allowed: bool = True  # 服务端总开关，客户端不能覆盖
+    web_search_default: bool = False  # 前端联网开关的默认值
 
     # 会话记忆压缩阈值（token 粗估，见 app/services/memory.py）
     # 超过 window 触发压缩，压到 target 以下为止；target < window 保证每轮压缩确实减负

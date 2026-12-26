@@ -1,8 +1,36 @@
 # 单实例 Agent 运行与恢复
 
+## LangGraph 执行与升级
+
+安装 requirements.txt 中的 LangGraph 1.3.6 和 langgraph-checkpoint 4.4.2。首次启动自动创建 graph_checkpoints 和 graph_writes 两张表。**升级前先完成旧版未结束的问答**。历史消息和 SSE 记录可以继续读取。当前执行配置版本为 `langgraph-v3`，早期手写循环、v1 和 v2 的未完成任务无法跨版本恢复，请求 resume 会返回 409，需重新提问。
+
+- [StateGraph](../app/agent/loop.py) 为每个 run 分配独立线程。节点用 Runtime.context 获取模型、原图和会话工具，图状态保存解析后的文本、计划、证据和输出。原图仍保存在任务输入和会话归档。
+- [执行图](../app/agent/flow.py) 将来源策略、指定检索、模型决策、证据判断和结束检查拆开。视觉节点可以单独直答。custom 流传递增量和业务事件，values 用于读取已完成节点的状态。接口汇总用量，透传图的业务事件。
+- [并行工具](../app/agent/dispatch.py) 在分发前完成权限、去重与预算检查。Send 为每次只读调用创建独立任务，results 通过 reducer 汇集。依赖查询放到下一轮。超时和工具服务异常转成业务结果，不自动重复扣费重试。
+- [SQLGraphSaver](../app/services/graph_store.py) 实现 BaseCheckpointSaver 的异步读写接口。LangGraph 决定何时保存和复用结果，SQLAlchemy 负责把检查点和任务写入保存在同一业务库，兼容 SQLite WAL 与 MySQL。只支持当前根图的执行与恢复，未实现历史分叉、子图命名空间或同步调用。图使用同步持久化策略，额外的数据库写入有延迟成本。
+- 图写入与业务终态是不同事务。若图已完成但最终消息尚未提交，恢复时可读取终态并重新交付。任务预算单独保存，恢复时沿用已结算用量。完成、取消或不可恢复的输入错误会在提交终态时清理图数据。可恢复的失败任务保留检查点，删除会话时一起删除。
+
+## 路由与输入
+
+`WEB_SEARCH_ALLOWED=false` 会禁用搜索工具。`WEB_SEARCH_DEFAULT=false` 只指定默认选择，客户端仍可主动开启。两者都不控制模型服务本身的出站流量。纯文本问题先应用来源规则，命中 FAQ 标准化题面或近似题面后优先查本地库。近似匹配仅处理不超过 512 字的输入，要求至少 6 个不同的相邻字符对重合，Dice 系数至少 0.72。领域词加疑问意图也会触发查库。关闭 AGENT_POLICY 后不强制首查，工具禁令仍生效。
+
+服务启动时检查索引同步结果、FAQ 数量和长文档片段数。仅在默认 BGE Dense、未启用重排、只有 FAQ 且索引就绪时启用题面筛选。查看 `/health/ready` 的 `route_min_overlap`，缺省或 0 表示未启用。修改阈值后重启，原有未完成任务会因配置变化拒绝恢复。
+
+新会话中的可选预检索如果触发题面筛选，`policy` 事件会携带 `overlap` 和 `overlap_min`。当 `reason=skip_probe`，本轮移除 `kb_search`，不会进行本地向量编码。强制核验、已有上下文或历史图片时保留检索机会。来源禁令始终优先。允许联网时，网络工具仍按本轮授权提供。
+
+每次最多 8 张图，每张 data URL 默认至多 5 MiB，最多 2500 万像素。接受 JPEG、PNG、GIF、WebP，设计稿对比至少两张图。空问题、场景或图片无效时在创建任务之前返回 422，超限返回 413。文字问题最多 32,768 字符。模型返回 length、content_filter 或既没有结束标志也没有用量时，终止本轮，已展示的增量文字可能不完整。
+
+## 回答模式与事件
+
+- `ANSWER_MODE=auto` 为默认配置。策略识别出的内部问题，以及需首查或预查的比较、归因、排障、多问句等任务启用严格核验。其余任务保留快速输出。一般知识预查没有相关候选时允许通用回答并收回工具。指定来源、内部问题或强制核验缺少必要证据时停止作答。
+- `ANSWER_MODE=fast` 保留流式输出，结束时检查引用编号。证据检查仍受 `EVIDENCE_CHECK` 控制。已输出文字无法撤回。
+- `ANSWER_MODE=strict` 或网页“核验”（请求字段 `force_verify=true`）要求可引用的编号资料。即使关闭普通证据检查也要先判断覆盖。禁止使用所需来源时不会绕过限制。截图观察和重看结果没有资料编号，单纯截图提取请使用自动模式。设计稿对比始终直接返回视觉结果。
+- `policy` 说明起始策略，`retrieval_quality` 记录每批候选的相关度、首位分数与分差，`evidence` 报告子问题覆盖和缺口。严格路径的 `verification` 带有尝试次数、结果和通过时的原文片段编号。以 `result_check.verification` 区分通过、跳过、未进入核验和失败。来源卡片和过程事件仍会先于正文发出。
+- 严格模式只在检查通过后交付正文。草稿在图检查点中可能暂存，恢复时不向浏览器重放。核验超时、格式异常或预算耗尽时不放行草稿。检查、生成、修正和复核均占用同一任务的模型调用预算。见[判断规则和复测方法](reliability.md#执行策略与代价)。
+
 ## 并发约定
 
-使用 Python 3.12 和一个 Uvicorn worker。一个数据库只能由一个运行中的 Roma 实例管理，切勿把线上库用作测试或评测实例。启动时会将遗留的 running 记录标记为 interrupted。多进程会破坏这个假设，MySQL 也不会自动提供跨进程执行权。
+使用 Python 3.12 和一个 Uvicorn worker。一个数据库只能由一个运行中的 Roma 实例管理，切勿把线上库用作测试或评测实例。启动时会将遗留的 running 记录标记为 interrupted。启动前通过本地文件锁防止重复启动。SQLite 文件库用数据库路径，MySQL 用本机数据目录。不同主机或不同锁路径不互斥，MySQL 也不会自动提供跨进程执行权。
 
 | 场景 | 行为 |
 | --- | --- |
@@ -36,7 +64,7 @@ curl -N -X POST "$base/runs/$rid/resume"   # 恢复失败或中断的任务
 ```
 
 - 断开 HTTP 连接只结束订阅，生产任务继续运行。每个事件有递增序号，token 分批写入。重连得到序号之后的已提交事件并跟随新事件。
-- 进程退出后，用户通过 resume 显式恢复。会话已有更新的请求、关键策略或模型配置发生变化时，服务拒绝恢复。每个 run 使用一份滚动快照，覆盖图片解析、工具计划、每项已完成的读取结果、证据判断和剩余预算。完成或取消后清理快照。恢复从最近的持久化边界开始，生成到一半的文本要重新生成。新一轮 run 事件标有 resumed，下游应清空上次未完成的回答。
+- 进程退出后，用户通过 resume 显式恢复。会话已有更新的请求、关键策略或模型配置发生变化时，服务拒绝恢复。使用同一个 LangGraph thread_id 恢复已完成的节点和工具分项结果。恢复从最近的持久化边界开始，生成到一半的文本要重新生成。新一轮 run 事件标有 resumed，下游应清空上次未完成的回答。
 - 外部调用完成到数据库提交之间发生崩溃，仍可能重试该调用。重复计费无法完全排除。请求幂等只在记录保留期间有效。停止本地任务也不保证上游立刻停止计费。
 - 未提供身份鉴权。请求、图片、消息、事件、失败快照均可能包含敏感数据。只在可信的本地环境使用，避免公网暴露。删除会话会删除 SQL 中对应的消息、任务、事件，旧文件和独立视觉缓存仍需按数据保留策略处理。
 
@@ -63,6 +91,8 @@ python -m uvicorn app.main:app --workers 1
 python -m unittest discover -s tests -v
 python -m app.eval.run_index --n 100
 python -m app.eval.run_load
+python -m app.eval.run_routing
+python -m app.eval.run_routing --calibrate  # 默认 BGE Dense，关闭重排，输出到终端
 for mode in bm25 dense hybrid rrf; do
   python -m app.eval.run_retrieval_v2 --pipeline "$mode" --top-k 4 \
     --set app/eval/fixtures/l4_100.json --json-out "data/eval_runs/v6/$mode.json" || break
@@ -84,6 +114,6 @@ python -m app.eval.run_dialogue --n 3 --out data/eval_runs/v6/dialogue.json
 
 - [ ] 用户身份认证与知识权限隔离。覆盖会话、运行记录、来源卡片、截图及检索前的权限过滤，增加跨用户访问测试。
 - [ ] 知识版本管理。支持平台、框架版本、有效期过滤和历史工单适用范围。
-- [ ] P2 保留 LangChain、LangGraph 对照实验，本阶段不引入框架。
+- [ ] 使用相同负载和预热条件对照旧版循环与 LangGraph 执行图的延迟、写入量和恢复开销。
 
 [模型预算控制与截图字段提取实验](vision-budget.md)

@@ -59,7 +59,7 @@ class AgentState:
     @classmethod
     def restore(cls, data):
         state = cls(
-            calls=data["calls"],
+            calls=list(data["calls"]),
             successful=set(data["successful"]),
             seen={tuple(pair) for pair in data["seen"]},
             stagnant=data["stagnant"],

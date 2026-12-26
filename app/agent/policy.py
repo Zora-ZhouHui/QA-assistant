@@ -1,8 +1,14 @@
-"""只把用户的明确要求转为硬约束，图片解析、工具结果不授予权限。"""
+"""用户原话和服务开关决定来源权限。知识匹配只能在许可范围内安排检索。"""
 
 import re
 from dataclasses import dataclass
 
+from app.agent.routing import (
+    calibrated_backend,
+    intent,
+    internal_question,
+    question_index,
+)
 from app.config import settings
 
 
@@ -12,12 +18,14 @@ class TaskPolicy:
     required: tuple[str, ...]
     blocked: str = ""
     kb: bool = True
+    reason: str = "model"
+    overlap: float | None = None
 
 
 _ACTION = r"(?:根据|依据|基于|查阅|检索|查询|参考|搜索|查看|看|查|使用|用|限)"
-_SOURCE = r"(?:公司)?(?:内部|本地)?(?:知识库|题库|文档|资料|FAQ)"
+_SOURCE = r"(?:公司)?(?:内部|本地|私有)?(?:知识库|题库|文档|资料|FAQ)"
 _LOCAL = _ACTION + r"(?:一下)?" + _SOURCE
-_DENY = r"(?:不要|不用|禁止|无需|别|请勿|不得|不允许|不能|不可)"
+_DENY = r"(?:不要|不必|不许|不|不用|禁止|无需|别|请勿|不得|不允许|不能|不可)"
 
 
 def search_text(query):
@@ -31,27 +39,31 @@ def search_text(query):
     ).strip()
 
 
-def policy_for(text, web, has_image):
+def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False):
+    original = text
     text = re.sub(r"\s+", "", text)
     local_only = re.search(r"(?:仅|只)(?:能)?" + _LOCAL, text, re.I)
     local = re.search(_LOCAL, text, re.I)
-    kb = not re.search(_DENY + r"(?:" + _ACTION + r")?(?:一下)?" + _SOURCE, text, re.I)
-    if not kb:
-        local = None
-    web = bool(
-        web
-        and not (local_only and local)
-        and not re.search(
-            r"(?:不(?:要|许|得|能|用|允许)?|禁止|无需|别|请勿|不可)(?:使用|进行|访问|调用)?(?:联网|上网|网络搜索|网页搜索|外网|互联网|web_search)",
-            text,
-        )
+    no_search = re.search(_DENY + r"(?:进行)?(?:检索|搜索|查找)(?:[，。！,!?？]|$)", text)
+    kb = not (
+        no_search or re.search(_DENY + r"(?:" + _ACTION + r")?(?:一下)?" + _SOURCE, text, re.I)
     )
+    network = r"(?:联网|上网|网络|外网|互联网|网页|web_search)"
+    web_only = re.search(r"(?:只|仅)(?:能)?(?:使用|用|查|看)?" + network, text, re.I)
+    deny_web = re.search(_DENY + r"(?:使用|用|进行|访问|调用|查|通过)?" + network, text, re.I)
+    web = bool(settings.web_search_allowed and web and not (no_search or local_only or deny_web))
+    if (web_only and not web) or (local_only and not kb):
+        return TaskPolicy(False, (), "来源要求冲突，请调整来源或开启联网。", False, "blocked")
+    if web_only:
+        kb = False
     if not settings.agent_policy:
         return TaskPolicy(web, (), kb=kb)
     required = []
-    if local:
+    if local and kb:
         required.append("kb_search")
-    if re.search(r"(?:今天|今日|最新|实时).{0,12}(?:新闻|资讯|行情|发布)", text):
+    if web_only or re.search(
+        r"(?:今天|今日|最新|实时).{0,12}(?:新闻|资讯|行情|发布|版本|价格|排名|政策)", text
+    ):
         if not web:
             return TaskPolicy(False, (), "当前禁止联网，无法核实时效信息。请提供来源或允许联网。")
         required.append("web_search")
@@ -59,7 +71,29 @@ def policy_for(text, web, has_image):
         if not has_image:
             return TaskPolicy(web, (), "没有找到此前的截图，请重新上传。")
         required.append("vision_lookup")
-    return TaskPolicy(web, tuple(required), kb=kb)
+    if required:
+        return TaskPolicy(web, tuple(required), kb=kb, reason="explicit")
+    if not screenshot:
+        task = intent(original)
+        if task == "direct":
+            return TaskPolicy(False, (), kb=False, reason="direct")
+    if kb and not screenshot:
+        if internal_question(original):
+            return TaskPolicy(web, ("kb_search",), reason="internal")
+        index = question_index(settings.faqs_file)
+        matched = index.match(original)
+        if matched:
+            return TaskPolicy(web, ("kb_search",), kb=True, reason=matched)
+        if task == "diagnose":
+            return TaskPolicy(web, ("kb_search",), reason="diagnose")
+        if task == "knowledge" and calibrated_backend():
+            overlap = None
+            if index.faq_only and settings.route_min_overlap and not protect_probe:
+                overlap = index.topic_overlap(original)
+                if overlap is not None and overlap < settings.route_min_overlap:
+                    return TaskPolicy(web, (), kb=False, reason="skip_probe", overlap=overlap)
+            return TaskPolicy(web, (), reason="probe", overlap=overlap)
+    return TaskPolicy(web, (), kb=kb)
 
 
 def contextual_query(query, memory):

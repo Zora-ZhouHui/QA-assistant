@@ -15,8 +15,6 @@
 """
 import argparse
 import hashlib
-from app.eval.report import metadata
-from app.services.retrieval.faq_bm25 import faq_index
 import json
 import math
 import time
@@ -27,9 +25,17 @@ from typing import Any, Callable, Dict, List
 from app.config import settings
 from app.core.embeddings import get_embedder
 from app.core.vectorstore import get_vector_store
-from app.eval.metrics import (cosine_similarity, hit_at_k, mean, mrr,
-                              ndcg_at_k, recall_at_k)
+from app.eval.metrics import (
+    cosine_similarity,
+    hit_at_k,
+    mean,
+    mrr,
+    ndcg_at_k,
+    recall_at_k,
+)
+from app.eval.report import metadata
 from app.services.faq_loader import load_all_faqs
+from app.services.retrieval.faq_bm25 import faq_index
 
 
 def _ranked_relevances(pred_ids: List[str], gold_id: str) -> List[float]:
@@ -54,7 +60,7 @@ def score_sample(sample: Dict[str, Any], top_k: int, retrieve_fn: Callable[[str]
 
 
 def build_retrieve_fn(
-    pipeline: str, top_k: int, store, embedder
+    pipeline: str, top_k: int
 ) -> Callable[[str], List[str]]:
     """按 --pipeline 选择检索路径，返回"query → 有序 faq_id 列表"的闭包。
 
@@ -66,12 +72,6 @@ def build_retrieve_fn(
     if pipeline == "bm25":
         index = faq_index()
         return lambda query: [r["id"] for r in index.search(query, top_k)]
-    if pipeline == "dense":
-        def fn(query: str) -> List[str]:
-            vec = embedder.embed_query(query)
-            return [it["faq_id"] for it in store.query_faq(vec, top_k)]
-        return fn
-
     from app.services.retrieval import get_retriever
 
     retriever = get_retriever()
@@ -79,7 +79,7 @@ def build_retrieve_fn(
 
     def fn(query: str) -> List[str]:
         items = retriever.retrieve(
-            query, top_k, collections=("faq",), mode="rrf" if pipeline == "rrf" else "hybrid", use_rerank=use_rerank
+            query, top_k, collections=("faq",), mode="hybrid" if use_rerank else pipeline, use_rerank=use_rerank
         )
         if use_rerank and any("rerank_score" not in it for it in items):
             raise RuntimeError("重排不可用，拒绝将降级结果写为重排实验")
@@ -273,7 +273,7 @@ def main() -> None:
 
         if not get_retriever().ensure_sparse():
             parser.error("缺少稀疏索引")
-    retrieve_fn = build_retrieve_fn(args.pipeline, args.top_k, store, embedder)
+    retrieve_fn = build_retrieve_fn(args.pipeline, args.top_k)
 
     by_level: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for s in samples:

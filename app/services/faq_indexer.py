@@ -1,4 +1,4 @@
-"""FAQ 启动同步：从洗数 JSON 加载题库 → 对齐答案签名 → 仅变化项重新向量化入库。
+"""FAQ 启动同步：从洗数 JSON 加载题库 → 对齐记录签名 → 仅变化项重新向量化入库。
 
 数据源是多个 GitHub 仓库，由 app.services.data_pipeline.wash_faqs 一次性
 "洗"成统一格式的 JSON（data/faqs.json，按源分组的混合结构）。启动时直接从
@@ -7,17 +7,17 @@ JSON 加载，不再实时抓取 GitHub；源仓库有更新时，重跑洗数�
 同步逻辑沿用 indexer.py 的 manifest 模式：
   - 用 data/faq_manifest.json 记录每道题内容的 md5 签名
   - 签名一致跳过，避免每次启动都重算 embedding（bge 向量化是 CPU 密集操作）
-  - 答案变了 → 批量覆盖入库
+  - 记录变了 → 批量覆盖入库
   - 题被删了 → 清掉对应向量
   - faq collection 为空但 manifest 非空（被手动清过） → 全部重建
 
 按源隔离（多源之后必须如此）：
   - 某个源在 JSON 中缺失 / 条目格式错误只跳过它自己，
     绝不清掉它（或别的源）已入库的向量；
-  - "源中删题"的清理只在 JSON 中存在的源内部做；
+  - "源中删题"的清理仅在非空、校验通过且本轮批次全部成功的源内执行；
   - wash 时被移除的源，其存量向量原样保留。
 
-注意：FAQ 只对 question 做 embedding，answer 仅进 metadata，参见 vectorstore.add_faq。
+注意：FAQ 只对 question 做 embedding，answer 存于正文和 metadata，参见 vectorstore.upsert_faq_batch。
 """
 
 import hashlib
@@ -38,7 +38,7 @@ _LEGACY_SOURCE = "agent-interview"
 
 
 class FaqManifest:
-    """FAQ 索引清单（data/faq_manifest.json）：记录每道题答案的签名。"""
+    """FAQ 索引清单（data/faq_manifest.json）：记录题目、答案、链接和章节的签名。"""
 
     def __init__(self, path) -> None:
         import json
@@ -135,6 +135,7 @@ def sync_faq() -> Dict[str, int]:
                 pending.append((rec, sig, old))
 
         # Upsert first. A crash before manifest publication is safe to retry.
+        failed_before = failed
         for offset in range(0, len(pending), settings.faq_batch_size):
             batch = pending[offset : offset + settings.faq_batch_size]
             rows = [r for r, _, _ in batch]
@@ -164,6 +165,8 @@ def sync_faq() -> Dict[str, int]:
             snapshot.save()
             manifest._save()
 
+        if failed > failed_before:
+            continue
         # 4. 源内清理：只删"属于本成功源、但本轮题目表里已不存在"的题。
         #    失败源 / 已从注册表移除的源不在此处理，其向量保留。
         for faq_id, entry in manifest.items():

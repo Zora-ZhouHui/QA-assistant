@@ -4,7 +4,7 @@
   大模型是逐 token 生成的，流式返回可以让用户边生成边看，
   不用等整段回答完。事件类型：
     vision_start —— 开始用多模态模型解析截图（含场景）
-    vision_token —— 图片解析文本的一个片段（只透传前端，不落轨迹）
+    vision_token —— 图片解析文本的一个片段（与文本增量一样按批持久化）
     vision_done  —— 图片解析完成（含接入 RAG 的完整问题文本）
     kb_searching —— Agent 正在检索本地知识库（含检索词）
     sources      —— 知识库检索到的参考资料（编号已分配）
@@ -20,19 +20,26 @@
 其他入口走 Agent 工具循环。最终两条消息和 done 事件由同一事务提交。
 """
 
+import base64
+import binascii
+import io
 import json
+from contextlib import aclosing
 from typing import List
 
 from fastapi import APIRouter, HTTPException
+from PIL import Image
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.agent import get_agent_service
+from app.agent.visual import VisionError
 from app.config import settings
 from app.core.llm import MissingAPIKey
 from app.core.usage import compute_cost
 from app.services.memory import get_memory_service
 from app.services.runtime import manager
-from app.services.vision import SCENES, get_vision_parser
+from app.services.vision import SCENES
 
 router = APIRouter(prefix="/api", tags=["chat"])
 
@@ -40,9 +47,11 @@ router = APIRouter(prefix="/api", tags=["chat"])
 class ChatRequest(BaseModel):
     request_id: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{8,128}$")
     # 文字入口必填；截图入口可只带图片（scene 指定场景），question 为可选的补充说明
-    question: str = Field(default="")
+    question: str = Field(default="", max_length=32768)
     top_k: int = Field(default=settings.top_k, ge=1, le=10)
     session_id: str = Field(..., min_length=8, max_length=128)
+    # 只可升级到严格核验，客户端不能关闭服务端要求的检查。
+    force_verify: bool = False
     # 是否允许 Agent 自动联网搜索（前端开关，默认值取配置）
     web_search_enabled: bool = Field(default=settings.web_search_default)
     # 可选的多模态附件：图片 base64 dataURL 列表
@@ -68,12 +77,34 @@ def _model_error(exc: Exception, stage: str) -> dict:
     return {"type": "error", "code": code, "message": f"{stage}失败：{message}"}
 
 
+def validate_image(image):
+    mime, _, payload = image.partition(";base64,")
+    formats = {"data:image/" + fmt: fmt.upper() for fmt in ("png", "jpeg", "webp", "gif")}
+    expected = formats.get(mime.lower())
+    if not expected or not payload:
+        raise HTTPException(422, "不支持的图片格式")
+    try:
+        raw = base64.b64decode(payload, validate=True)
+        with Image.open(io.BytesIO(raw), formats=[expected]) as decoded:
+            if decoded.width * decoded.height > 25_000_000:
+                raise HTTPException(413, "图片分辨率超限")
+            decoded.verify()
+    except (ValueError, binascii.Error, OSError, SyntaxError, Image.DecompressionBombError):
+        raise HTTPException(422, "图片格式或编码非法")
+
+
 @router.post("/chat")
 async def chat(req: ChatRequest):
-    if len(req.images or []) > 8 or any(
-        len(im) > settings.max_image_bytes for im in req.images or []
-    ):
+    if not req.images and not req.question.strip():
+        raise HTTPException(422, "请输入问题或上传截图")
+    if req.images and req.scene.strip() not in SCENES:
+        raise HTTPException(422, "请先选择有效的截图场景")
+    if len(req.images) > 8 or any(len(im) > settings.max_image_bytes for im in req.images):
         raise HTTPException(413, "图片数量或大小超限")
+    if req.scene.strip() == "design_compare" and len(req.images) < 2:
+        raise HTTPException(422, "设计稿对比需要至少两张图")
+    for image in req.images:
+        await run_in_threadpool(validate_image, image)
     return await manager.start(req, generate)
 
 
@@ -113,164 +144,54 @@ async def generate(req, run):
     scene = (req.scene or "").strip()
     question = (req.question or "").strip()
 
-    # 图片格式校验失败时仅记录错误事件，不写入对话历史。
-    for img in images:
-        if not (img.startswith("data:image/") and ";base64," in img):
-            yield ({"type": "error", "message": "图片格式非法：仅支持 data:image/...;base64"})
-            return
-        if len(img) > settings.max_image_bytes:
-            yield ({"type": "error", "message": "图片过大，请压缩后重试"})
-            return
-
-    if not question and not images:
-        yield ({"type": "error", "message": "请输入问题或上传截图"})
-        return
-
-    # 截图问答前置校验：场景必须合法（视觉模型是否配置由 VisionParser 在调用时校验）
-    if images:
-        if scene not in SCENES:
-            yield (
-                {
-                    "type": "error",
-                    "message": "请先选择截图场景（控制台报错 / 布局错位 / 设计稿对比）",
-                }
-            )
-            return
-
-    # 加载该会话的记忆（近轮原文 + 滚动摘要）；非法 session_id 在此抛错
+    memory = await mem_service.load(req.session_id)
+    rag_question = question
+    vision_usage = agent_usage = None
+    full_answer, lookup_usages = [], []
+    if not images:
+        yield dict(type="question", question=question)
     try:
-        memory = await mem_service.load(req.session_id)
-    except ValueError as e:
-        yield ({"type": "error", "message": f"会话标识非法: {e}"})
-        return
-
-    # 截图问答：VisionParser 把图片按场景指令流式解析成纯文本（图→文）。
-    # 解析完成后把文本作为问题接入下面的 Agent 工具循环，不改动任何检索逻辑。
-    vision_usage = None  # 图片解析那一步的 token 用量（含 model），done 时并入汇总
-    if images and "vision" in run.state:
-        rag_question, vision_usage = run.state["vision"]
-        direct_answer = SCENES[scene].direct_answer
-        log_question = f"截图场景：{SCENES[scene].label}"
-    elif images:
-        spec = SCENES[scene]
-        yield ({"type": "vision_start", "scene": scene, "label": spec.label})
-
-        parser = get_vision_parser()
-        parts: List[str] = []
-        try:
-            async for chunk in parser.stream_parse(images, scene, note=question):
-                parts.append(chunk)
-                yield ({"type": "vision_token", "content": chunk})
-        except Exception as e:
-            yield (_model_error(e, "图片解析"))
-            return
-
-        analysis = "".join(parts).strip()
-        if not analysis:
-            yield ({"type": "error", "message": "图片解析未返回内容，请更换截图后重试"})
-            return
-        vision_usage = parser.last_usage
-
-        # 直接作答场景（如设计稿对比）：视觉解析结果即最终答案，跳过 Agent/RAG。
-        # 其余场景：解析文本 + 按场景的追问句（驱动模型调用检索工具），补充说明可选追加。
-        direct_answer = spec.direct_answer
-        if direct_answer:
-            rag_question = analysis
-        else:
-            rag_question = f"{analysis}\n\n{spec.followup}"
-            if question:
-                rag_question = f"{rag_question}\n\n补充说明：{question}"
-
-        await run.save(vision=[rag_question, vision_usage])
-        yield (
-            {
-                "type": "vision_done",
-                "scene": scene,
-                "label": spec.label,
-                "question": rag_question,
-                "cached": parser.cache_hit,
-            }
+        stream = agent.run_stream(
+            question,
+            memory,
+            req.web_search_enabled,
+            session_id=req.session_id,
+            top_k=req.top_k,
+            force_verify=req.force_verify,
+            run=run,
+            images=images,
+            scene=scene,
         )
-        # 日志/回放里的"提问"节点用场景名（解析全文已在用户消息中展示，避免重复堆叠）
-        log_question = f"截图场景：{spec.label}"
-    else:
-        rag_question = question
-        log_question = question
-        direct_answer = False
-
-    # 按问题切分日志。
-    yield {"type": "question", "question": log_question}
-
-    # Agent 工具循环（截图问答与文字问答共用同一套逻辑）：模型自决检索本地库
-    # （kb_search）/ 联网（web_search）/ 直答；KB 检索不再固定前置，无关问题
-    # 直接作答省掉向量检索等待。收集完整回答用于落库。
-    # 直接作答场景（如设计稿对比）跳过该循环：视觉对比文本即最终回答。
-    full_answer: list = []
-    agent_usage = None  # Agent 循环的 token 用量汇总（含 llm_calls / model）
-    lookup_usages: list = []  # vision_lookup 重看截图的逐次用量（独立视觉调用）
-    if direct_answer:
-        full_answer.append(rag_question)
-        yield ({"type": "token", "content": rag_question})
-    else:
-        try:
-            async for event in agent.run_stream(
-                rag_question,
-                memory,
-                req.web_search_enabled,
-                session_id=req.session_id,
-                user_instruction=question,
-                top_k=req.top_k,
-                run=run,
-            ):
-                if event["type"] == "token":
-                    full_answer.append(event["content"])
-                    yield ({"type": "token", "content": event["content"]})
-                elif event["type"] in {
-                    "policy",
-                    "guard",
-                    "evidence",
-                    "result_check",
-                    "sources",
-                    "web_sources",
-                }:
-                    yield (event)
-                elif event["type"] == "llm_start":
-                    yield ({"type": "llm_start", "call": event["call"]})
-                elif event["type"] == "kb_searching":
-                    yield ({"type": "kb_searching", "query": event["query"]})
-                elif event["type"] == "searching":
-                    yield ({"type": "searching", "query": event["query"]})
-                elif event["type"] == "vision_lookup":
-                    yield ({"type": "vision_lookup", "query": event["query"]})
-                elif event["type"] == "vision_lookup_done":
-                    # usage 只在内部聚合（缓存命中为 None 自动跳过），不透传前端
+        async with aclosing(stream):
+            async for event in stream:
+                kind = event["type"]
+                if kind == "vision_done":
+                    rag_question = event["question"]
+                    vision_usage = event.get("usage")
+                    yield {k: v for k, v in event.items() if k != "usage"}
+                    yield dict(type="question", question=f"截图场景：{SCENES[scene].label}")
+                elif kind == "vision_lookup_done":
                     if event.get("usage"):
                         lookup_usages.append(event["usage"])
-                    yield (
-                        {
-                            "type": "vision_lookup_done",
-                            "query": event["query"],
-                            "chars": event["chars"],
-                        }
-                    )
-                elif event["type"] == "usage":
-                    # 只在内部聚合，不透传：用量随 done 事件一次性下发
+                    yield dict(type=kind, query=event["query"], chars=event["chars"])
+                elif kind == "usage":
                     agent_usage = event
-                elif event["type"] == "search_failed":
-                    yield (
-                        {
-                            "type": "search_failed",
-                            "query": event["query"],
-                            "message": event["message"],
-                            "reason": event.get("reason"),
-                        }
-                    )
-        except TimeoutError:
-            yield dict(type="error", code="capacity_timeout", message="资源等待超时，请稍后重试")
-            return
-        except Exception as e:
-            yield (_model_error(e, "生成"))
-            return
+                else:
+                    if kind == "token":
+                        full_answer.append(event["content"])
+                    yield event
+    except VisionError as exc:
+        if exc.__cause__:
+            yield _model_error(exc.__cause__, "图片解析")
+        else:
+            yield dict(type="error", message=str(exc))
+        return
+    except TimeoutError:
+        yield dict(type="error", code="capacity_timeout", message="资源等待超时，请稍后重试")
+        return
+    except Exception as e:
+        yield _model_error(e, "生成")
+        return
 
     user = dict(role="user", content=question)
     context = dict(role="user", content=rag_question)

@@ -89,7 +89,12 @@ def engine_for(url):
         args["charset"] = "utf8mb4"
     if url.startswith("mysql+") and settings.mysql_public_key:
         args["server_public_key"] = Path(settings.mysql_public_key).read_bytes()
-    engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True, connect_args=args)
+    # SQLite serializes writers. Queue short transactions in asyncio rather than
+    # sending many blocked writers to SQLite's busy handler and worker threads.
+    pool = {"pool_pre_ping": True}
+    if url.startswith("sqlite+") and ":memory:" not in url:
+        pool = {"pool_size": 1, "max_overflow": 0}
+    engine = create_async_engine(url, hide_parameters=True, connect_args=args, **pool)
     if engine.dialect.name == "sqlite":
 
         @event.listens_for(engine.sync_engine, "connect")
