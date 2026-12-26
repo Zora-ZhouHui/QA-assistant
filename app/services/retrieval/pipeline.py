@@ -23,7 +23,6 @@ from app.core.capacity import rerank_gate
 from app.core.embeddings import get_embedder
 from app.core.vectorstore import get_vector_store
 from app.services.retrieval.base import Candidate, candidate_id
-from app.services.retrieval.dense import DenseRetriever
 from app.services.retrieval.rerank import RerankUnavailable, get_reranker
 from app.services.retrieval.sparse import get_bm25_index
 
@@ -61,16 +60,15 @@ class HybridRetriever:
         self._build_lock = threading.Lock()
         self._store = get_vector_store()
         self._embedder = get_embedder()
-        self._dense = DenseRetriever(self._store)
         self._sparse = get_bm25_index()
 
     # ---------- 稀疏索引 ----------
-    def ensure_sparse(self) -> bool:
+    def ensure_sparse(self, *, refresh=False) -> bool:
         """确保 BM25 索引已构建（进程内只建一次）。返回是否可用。"""
-        if self._sparse.is_built():
+        if not refresh and self._sparse.is_built():
             return True
         with self._build_lock:
-            if self._sparse.is_built():
+            if not refresh and self._sparse.is_built():
                 return True
             return self._build_sparse()
 
@@ -101,9 +99,9 @@ class HybridRetriever:
         query_vec = self._embedder.embed_query(query)
 
         embedded = time.perf_counter()
-        pool: List[Candidate] = self._dense.retrieve(
-            query_vec, settings.retrieval_candidate_k, collections
-        )
+        # Dense top-k needs at most k hits per collection. Only expand for fusion/reranking.
+        k = top_k if mode == "dense" and not use_rerank else max(top_k, settings.retrieval_candidate_k)
+        pool: List[Candidate] = self._store.query_all(query_vec, k, collections)
 
         dense_done = time.perf_counter()
         # 稀疏只扩池：把稠密没召回、但词面精确命中的候选补进池子，
@@ -133,7 +131,7 @@ class HybridRetriever:
             (time.perf_counter() - sparse_done) * 1000,
         )
 
-        if mode != "rrf":
+        if mode == "hybrid":
             pool.sort(key=lambda item: item["score"], reverse=True)
         if use_rerank and pool:
             # Explicit offline experiments always rank the full pool.
@@ -184,4 +182,4 @@ def build_sparse_index() -> bool:
     if (settings.retrieval_mode or "dense").strip().lower() not in {"hybrid", "rrf"}:
         logger.info("检索模式非 hybrid，跳过 BM25 索引预热")
         return False
-    return get_retriever().ensure_sparse()
+    return get_retriever().ensure_sparse(refresh=True)

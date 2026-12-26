@@ -3,14 +3,14 @@
 schema 遵循 OpenAI function calling 标准格式（跨厂商通用）；
 执行委托给 services/search 层，本文件不关心具体搜索引擎。
 
-返回约定（供 loop.py 统一处理）：
-  web_results 非空 → loop 给结果接续编号后回灌模型 + 推送前端；
+返回约定（供 dispatch.py 统一处理）：
+  web_results 非空 → merge 节点给结果接续编号后回灌模型 + 推送前端；
   web_results 为空 → output 文本（错误/空结果说明）直接回灌给模型降级。
 """
 
-import json
 from typing import Any, Dict
 
+from app.agent.state import tool_query
 from app.core.capacity import slot
 from app.services.search import SearchError, get_search_provider
 
@@ -35,10 +35,7 @@ WEB_SEARCH_SCHEMA = {
 
 
 async def run_web_search(arguments: str) -> Dict[str, Any]:
-    try:
-        query = str(json.loads(arguments or "{}").get("query") or "").strip()
-    except json.JSONDecodeError:
-        query = ""
+    query = tool_query(arguments)
     if not query:
         return {"output": "错误：缺少有效的搜索词 query。", "web_results": []}
 

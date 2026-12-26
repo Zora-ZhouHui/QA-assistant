@@ -8,7 +8,7 @@ HTML 文件在这里只是"知识来源"——取出正文文字参与问答，
   向量化比较耗时，没必要每次启动都把所有文件重算一遍。
   用 data/index_manifest.json 记录每个文件的"签名"（修改时间 + 大小）：
     - 新文件            → 入库
-    - 签名变化的文件     → 删掉旧向量，重新入库
+    - 签名变化的文件     → 准备新向量，写入成功后清理旧片段
     - 目录里已删除的文件  → 删掉对应向量
     - 其余未变化的文件    → 跳过
   另外如果发现向量库是空的（比如手动删了 data/chroma/），清单作废，全部重建。
@@ -45,7 +45,7 @@ def scan_knowledge_files() -> List[Path]:
                     settings.faq_cache_dir, data_dir / "eval_runs"}
     files: List[Path] = []
     for path in sorted(data_dir.rglob("*")):
-        if not path.is_file():
+        if path.is_symlink() or not path.is_file():
             continue
         if path == data_dir / "embedding_model.txt" or runtime_dirs.intersection(path.parents):
             continue
@@ -65,10 +65,9 @@ class IndexManifest:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
-            json.dumps(self._entries, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._entries, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(self.path)
 
     def get(self, rel_path: str) -> Optional[Dict[str, Any]]:
         return self._entries.get(rel_path)
@@ -134,9 +133,6 @@ def sync_index() -> Dict[str, int]:
 
         doc_id = doc_id_for(rel)
         try:
-            if old:
-                # 文件内容变了：先清掉旧向量，避免新旧片段混在一起
-                store.delete(doc_id)
             result = service.ingest_file(path, source=rel, doc_id=doc_id)
             manifest.upsert(
                 rel,

@@ -38,6 +38,7 @@ class LLMClient:
             self._clients[key] = AsyncOpenAI(
                 api_key=api_key,
                 base_url=base_url,
+                max_retries=0,  # One budget reservation per upstream attempt.
             )
         return self._clients[key]
 
@@ -99,8 +100,7 @@ class LLMClient:
             cap = await budget.reserve(model_id)
             if cap is not None:
                 kwargs["max_tokens"] = cap
-            client = client.with_options(max_retries=0)
-        trunc = False
+        finish = None
 
         # 流式 tool_calls 分片拼装：index → {id, name, arguments 增量累加}
         tool_acc: Dict[int, Dict[str, str]] = {}
@@ -119,8 +119,7 @@ class LLMClient:
                         }
                     if not chunk.choices:
                         continue
-                    if getattr(chunk.choices[0], "finish_reason", None) == "length":
-                        trunc = True
+                    finish = getattr(chunk.choices[0], "finish_reason", None) or finish
                     delta = chunk.choices[0].delta
                     if delta is None:
                         continue
@@ -141,8 +140,10 @@ class LLMClient:
         finally:
             if budget:
                 await budget.settle(model_id, usage_seen)
-        if trunc and budget and cap is not None:
+        if finish == "length" and budget and cap is not None:
             budget.reject("模型输出达到长度限制，回答不完整")
+        if finish in ("length", "content_filter") or (not finish and not usage_seen):
+            raise RuntimeError("上游模型流未正常完成")
         # 以"是否真的收到过分片"为准（部分兼容层的 finish_reason 不规范）
         if usage_seen:
             yield {"type": "usage", "usage": usage_seen, "model": model_id}

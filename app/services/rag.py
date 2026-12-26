@@ -29,7 +29,7 @@ class RAGService:
         """解析 + 切片 + 向量化 + 写库。
 
         doc_id 由调用方给定（同一文件路径对应稳定 id），
-        这样文件更新时可以先删旧向量再重新写入。
+        同一编号的切片写入成功后，再移除多余旧切片。
         返回 doc_id 和切片数。
         """
         text = load_text(file_path)
@@ -37,39 +37,10 @@ class RAGService:
         if not chunks:
             raise ValueError("文档内容为空，无法入库")
 
-        # 分块之后、向量化之前：把这批切片落盘成快照，供人工核对
-        get_snapshot().replace_doc(doc_id, source, chunks)
-
         embeddings = get_embedder().embed_documents(chunks)
-        get_vector_store().add(doc_id, chunks, embeddings, source=source)
+        get_vector_store().upsert_document(doc_id, chunks, embeddings, source=source)
+        get_snapshot().replace_doc(doc_id, source, chunks)
         return {"doc_id": doc_id, "chunk_count": len(chunks)}
-
-    def ingest_faq(
-        self,
-        faq_id: str,
-        question: str,
-        answer: str,
-        source_url: str,
-        section: str,
-    ) -> Dict[str, Any]:
-        """FAQ 入库：只对 question 做 embedding，answer 仅作为 metadata 存储。
-
-        注意：用 embed_documents 而非 embed_query——FAQ 的 question 在这里是被检索的
-        "文档侧"，不应加 query 指令前缀；用户输入才是 query 端。
-        """
-        # 向量化之前：FAQ 只有 question 进 embedder，快照也只记录 question
-        get_snapshot().replace_faq(faq_id, question, section, source_url)
-
-        question_embedding = get_embedder().embed_documents([question])[0]
-        get_vector_store().add_faq(
-            faq_id=faq_id,
-            question=question,
-            answer=answer,
-            source_url=source_url,
-            section=section,
-            question_embedding=question_embedding,
-        )
-        return {"faq_id": faq_id}
 
     # ---------- 检索 ----------
     async def search(self, question: str, top_k: int) -> List[Dict[str, Any]]:
@@ -80,8 +51,7 @@ class RAGService:
             from app.services.retrieval.faq_bm25 import faq_index
 
             return await retrieve_cpu(lambda: faq_index().search(question, top_k))
-        retriever = get_retriever()
-        return await retrieve_cpu(retriever.retrieve, question, top_k)
+        return await retrieve_cpu(lambda: get_retriever().retrieve(question, top_k))
 
 
 @lru_cache

@@ -39,8 +39,13 @@
           <button id="imageBtn" class="image-btn" title="上传截图（也可直接粘贴或拖拽）">图片</button>
           <input type="file" id="imageInput" accept="image/*" multiple hidden>
           <textarea id="questionInput" rows="1" placeholder="输入问题，Enter 发送，Shift+Enter 换行；支持粘贴/拖拽截图"></textarea>
+          <label class="web-toggle" title="要求用编号资料逐条核验后再输出，可能额外调用模型。设计稿对比直接返回视觉结果。">
+            <input type="checkbox" id="verifyCheck">
+            <span class="web-toggle-track"></span>
+            <span>核验</span>
+          </label>
           <label class="web-toggle" title="允许助手自动联网搜索最新信息">
-            <input type="checkbox" id="webSearchCheck" checked>
+            <input type="checkbox" id="webSearchCheck">
             <span class="web-toggle-track"></span>
             <span>联网</span>
           </label>
@@ -94,7 +99,7 @@
 
   <script src="/static/vendor/marked.min.js"></script>
   <script src="/static/vendor/purify.min.js"></script>
-  <script src="/static/app.js?v=22"></script>
+  <script src="/static/app.js?v=lg3-1"></script>
 </body>
 
 </html>

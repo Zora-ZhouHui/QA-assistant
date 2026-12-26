@@ -12,8 +12,9 @@ JSON 由 app.services.data_pipeline.wash_faqs（洗数脚本，该目录不随�
   - 单个源在 JSON 中缺失 / 条目格式错误 → 该源记为 CrawlFailure，
     sync_faq 据此跳过该源（不清理其存量向量），与"在线抓取失败"的处理一致；
   - 文件整体缺失 / 解析失败 → 返回空字典，sync_faq 据此跳过同步；
-  - 单条记录字段不完整 → 跳过该条，记 warning，不影响同源其他条目。
+  - 单条损坏或 ID 冲突 → 整个受影响源不参与本次同步，避免误删旧向量。
 """
+
 import json
 import logging
 from dataclasses import dataclass
@@ -84,22 +85,33 @@ def load_faqs_by_source(path: Optional[Path] = None) -> Dict[str, SourceResult]:
         return {}
 
     results: Dict[str, SourceResult] = {}
+    owners = {}
+    failed = set()
     for source_name, items in raw.items():
-        if not isinstance(items, list):
-            results[source_name] = CrawlFailure(
-                error=f"源 {source_name} 的条目不是列表"
-            )
+        if not isinstance(items, list) or not items:
+            results[source_name] = CrawlFailure(error=f"源 {source_name} 的条目为空或不是列表")
             continue
         records: List[FaqRecord] = []
-        bad = 0
         for item in items:
             try:
-                records.append(FaqRecord(**item))
-            except Exception:
-                bad += 1
-        if bad:
-            logger.warning("源 %s 跳过 %d 条格式异常的条目", source_name, bad)
+                row = FaqRecord(**item)
+                if (
+                    not all(isinstance(v, str) for v in vars(row).values())
+                    or not all(x.strip() for x in (row.faq_id, row.question, row.answer))
+                    or row.source != source_name
+                ):
+                    raise ValueError("invalid fields")
+            except (ValueError, TypeError):
+                failed.add(source_name)
+                continue
+            if row.faq_id in owners:
+                failed.update((source_name, owners[row.faq_id]))
+            owners[row.faq_id] = source_name
+            records.append(row)
         results[source_name] = records
+    for name in failed:
+        logger.warning("源 %s 含无效记录或 ID 冲突，保留旧索引", name)
+        results[name] = CrawlFailure(error="FAQ 数据不完整或 ID 冲突")
     return results
 
 

@@ -186,7 +186,9 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         kb = AsyncMock(return_value={"error": "unavailable"})
         with patch.dict(TOOL_EXECUTORS, kb_search=kb):
             events = await self.stream("什么是 ReAct？", [call("kb_search", "ReAct")], "不可靠答案")
-        self.assertEqual(events[-2]["stop"], "kb_unavailable")
+        self.assertEqual(
+            next(e["stop"] for e in events if e["type"] == "result_check"), "kb_unavailable"
+        )
         self.assertNotIn("不可靠答案", [e.get("content") for e in events])
 
     async def test_budget(self):
@@ -204,11 +206,13 @@ class Flows(unittest.IsolatedAsyncioTestCase):
             events = await self.stream(
                 "根据知识库比较 A 和 B",
                 '{"status":"partial","query":"B"}',
-                '{"status":"sufficient"}',
+                '{"status":"sufficient","coverage":[{"point":"A","sources":[1]},{"point":"B","sources":[2]}]}',
                 "答案[资料1][资料2]",
+                '{"complete":true,"checks":[{"id":1,"supported":true,"evidence":["1:1","2:1"]}]}',
             )
         self.assertEqual(kb.await_count, 2)
-        self.assertEqual(events[-1]["usage"]["total_tokens"], 9)
+        self.assertEqual(events[-1]["usage"]["total_tokens"], 12)
+        self.assertEqual(events[-2]["verification"], "passed")
         self.assertEqual(events[-2]["invalid"], [])
 
     async def test_no_progress(self):

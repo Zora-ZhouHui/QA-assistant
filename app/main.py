@@ -20,6 +20,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
+from app.agent.routing import calibrated_backend, question_index
 from app.api import routes_chat, routes_docs, routes_sessions
 from app.config import settings
 from app.core.embeddings import embedding_model_changed, stamp_embedding_model
@@ -51,25 +52,31 @@ WEB_STATIC_DIR = Path(__file__).parent / "web" / "static"
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    from filelock import FileLock
+    from sqlalchemy.engine import make_url
+
     from app.services.memory import get_memory_service
     from app.services.runtime import manager
 
     settings.sessions_dir.mkdir(parents=True, exist_ok=True)
-    mem = get_memory_service()
-    await mem.open()
-    try:
-        async with index_lifespan(app):
-            yield
-    finally:
-        await manager.close()
-        await mem.engine.dispose()
+    # Acquire before initialize() marks previous running tasks as interrupted.
+    db = make_url(settings.database_url) if settings.database_url else None
+    path = settings.data_dir / "roma.db"
+    if db and db.get_backend_name() == "sqlite" and db.database and db.database != ":memory:":
+        path = Path(db.database)
+    with FileLock(str(path.resolve()) + ".lock", timeout=0):
+        mem = get_memory_service()
+        try:
+            await mem.open()
+            async with index_lifespan(app):
+                yield
+        finally:
+            await manager.close()
+            await mem.engine.dispose()
 
 
 @asynccontextmanager
 async def index_lifespan(app: FastAPI):
-    # 会话记忆目录：每个 session 一个子目录，启动时确保存在
-    settings.sessions_dir.mkdir(parents=True, exist_ok=True)
-
     # 启动顺序：
     #   0) 换过 embedding 模型 → 旧向量维度/语义空间已变，先整库清空，强制全量重建
     #   1) 爬取 D2L 文档站 → 落盘 md 到 data/d2l/（仅本地存在数据管线时执行）
@@ -83,14 +90,21 @@ async def index_lifespan(app: FastAPI):
     app.state.index = dict(
         ready=False,
         mode=settings.retrieval_mode,
+        web_search_default=settings.web_search_allowed and settings.web_search_default,
+        web_search_allowed=settings.web_search_allowed,
         top_k=settings.top_k,
         policy=settings.agent_policy,
+        semantic_routing=settings.semantic_routing,
+        answer_mode=settings.answer_mode,
         rewrite=settings.query_rewrite,
         evidence_check=settings.evidence_check,
         rerank=settings.rerank_enabled,
         max_rounds=settings.search_max_rounds,
         max_calls=settings.max_tool_calls,
     )
+    question_index.cache_clear()
+    if settings.agent_policy:
+        await run_in_threadpool(question_index, settings.faqs_file)
     if settings.retrieval_mode == "bm25":
         faq_index.cache_clear()
         try:
@@ -124,6 +138,10 @@ async def index_lifespan(app: FastAPI):
         chunks=chunks,
         failures=failures,
     )
+    if calibrated_backend():
+        index = question_index(settings.faqs_file)
+        index.faq_only = app.state.index["ready"] and not chunks and count == expected
+        app.state.index["route_min_overlap"] = settings.route_min_overlap if index.faq_only else 0
     yield
 
 

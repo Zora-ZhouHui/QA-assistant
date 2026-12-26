@@ -4,6 +4,7 @@ const inputEl = document.getElementById('questionInput');
 const sendBtn = document.getElementById('sendBtn');
 const sessionListEl = document.getElementById('sessionList');
 const newSessionBtn = document.getElementById('newSessionBtn');
+const verifyCheck = document.getElementById("verifyCheck");
 const webSearchCheck = document.getElementById('webSearchCheck');
 const imageBtn = document.getElementById('imageBtn');
 const imageInput = document.getElementById('imageInput');
@@ -173,7 +174,10 @@ function renderImagePreview() {
 // ---------- Markdown 渲染（本地 vendor 库，DOMPurify 消毒防 XSS） ----------
 function renderMarkdown(text) {
   if (typeof marked === 'undefined') return null;
-  return DOMPurify.sanitize(marked.parse(text || '', { breaks: true, gfm: true }));
+  return DOMPurify.sanitize(marked.parse(text || '', { breaks: true, gfm: true }), {
+    USE_PROFILES: { html: true }, FORBID_TAGS: ['img', 'video', 'audio', 'source', 'style', 'form'],
+    FORBID_ATTR: ['style', 'src', 'srcset', 'poster', 'background']
+  });
 }
 
 // 回答专用渲染：
@@ -185,7 +189,7 @@ function renderAnswerHTML(text, sourcesCount, withCitations) {
   let prepared = text || '';
   if (withCitations) {
     prepared = prepared.replace(/\[资料\s*(\d+)\]/g, (m, n) => {
-      const invalid = sourcesCount && Number(n) > sourcesCount;
+      const invalid = Number(n) < 1 || Number(n) > sourcesCount;
       return `<sup class="cite${invalid ? ' cite-invalid' : ''}" data-n="${n}">${n}</sup>`;
     });
   } else {
@@ -306,15 +310,33 @@ function logAssessment(evt) {
   const labels = {sufficient:'充分', partial:'部分覆盖', insufficient:'不足', conflicting:'冲突',
     clarify:'需澄清', no_progress:'无新增资料', unverified:'未做语义判定', check_failed:'判定失败'};
   if (evt.type === 'policy') {
-    detail.textContent = `检索策略 · ${evt.kb === false ? '禁止查库' : evt.mode} · ${evt.web ? '允许联网' : '禁止联网'} · ${evt.required.join('、') || '自主决策'}`
+    const reasons = {skip_probe:'跳过本地预检索', internal:'内部问题', diagnose:'故障排查', direct:'直接处理', explicit:'指定来源', faq_exact:'题面命中', faq_overlap:'题面相近', domain_question:'领域问题', blocked:'来源受限'};
+    detail.textContent = `检索策略 · ${evt.reason === 'skip_probe' ? '题面相关度低' : evt.kb === false ? '禁止查库' : evt.mode} · ${evt.web ? '允许联网' : '禁止联网'} · ${evt.required.join('、') || (evt.reason === 'probe' ? '本地预查' : '自主决策')}`
+      + (reasons[evt.reason] ? ' · ' + reasons[evt.reason] : '')
+      + (evt.overlap != null ? ` · 题面字对覆盖率 ${(100 * evt.overlap).toFixed(1)}%（阈值 ${(100 * evt.overlap_min).toFixed(1)}%）` : '')
+      + (evt.strict ? ' · 严格核验' : '')
       + (evt.rewritten ? ' · 补全问题 ' + evt.rewritten : '');
+  } else if (evt.type === 'retrieval_quality') {
+    const bands = {low:'相关度不足，已排除', medium:'需检查证据', high:'高相关', empty:'无候选', uncalibrated:'未校准'};
+    detail.textContent = `候选筛选 · ${bands[evt.band]} · ${evt.count} 条`
+      + (evt.score != null ? ` · 首位相似度 ${evt.score}` : '')
+      + (evt.gap != null ? ` · 前两名分差 ${evt.gap}` : '');
+  } else if (evt.type === 'verification') {
+    const verdict = {passed:'通过', invalid_citations:'引用格式有误', unsupported:'证据不足', check_failed:'判定失败'};
+    detail.textContent = `第 ${evt.attempt} 次核验 · ${evt.count} 条陈述 · ${verdict[evt.status]}`
+      + (evt.retry ? ' · 正在修正' : '');
   } else if (evt.type === 'evidence') {
     detail.textContent = `第 ${evt.round} 轮 · 新增 ${evt.added} · 累计资料 ${evt.count} · ${labels[evt.status] || evt.status} ${evt.missing}`;
+    if (evt.coverage?.length) {
+      detail.textContent += ' · 子问题有依据 ' + evt.coverage.filter(p => p.sources.length).length + '/' + evt.coverage.length;
+    }
   } else if (evt.type === 'guard') {
     detail.textContent = evt.tool + ' · ' + evt.message;
   } else {
-    const check = evt.invalid.length ? '引用越界 ' + evt.invalid.join('、') :
-      evt.missing ? '未标注引用' : '未发现越界引用';
+    const verification = {passed:'逐条核验通过', not_run:'未进入逐条核验', unsupported:'证据不足，已拒答',
+      invalid_citations:'引用有误，已拒答', check_failed:'核验失败，已拒答'};
+    const check = verification[evt.verification] || (evt.invalid.length ? '引用越界 ' + evt.invalid.join('、') :
+      evt.missing ? '未标注引用' : '仅检查编号，未发现越界引用');
     detail.textContent = `结束 · ${evt.stop} · 工具 ${evt.tools.length} 次 · 模型 ${evt.llm_calls} 次 · ${check}`;
   }
   step.appendChild(detail);
@@ -461,12 +483,12 @@ function logToolFinish(docs, kind) {
     list.forEach(d => {
       const li = document.createElement('li');
       const idx = `<span class="log-result-idx">[资料${d.index}]</span>`;
-      if (kind === 'web' && d.source) {
+      if (kind === 'web' && /^https?:\/\//i.test(d.source)) {
         li.innerHTML = idx;
         const a = document.createElement('a');
         a.href = d.source;
         a.target = '_blank';
-        a.rel = 'noopener';
+        a.rel = 'noopener noreferrer';
         a.textContent = _resultTitle(d, kind);
         li.appendChild(a);
         const src = document.createElement('span');
@@ -695,7 +717,7 @@ function renderSourcesBlock(sources) {
       name = document.createElement('a');
       name.href = s.source;
       name.target = '_blank';
-      name.rel = 'noopener';
+      name.rel = 'noopener noreferrer';
       name.classList.add('source-name', 'link');
     } else {
       name = document.createElement('span');
@@ -942,7 +964,7 @@ function renderTrace(events) {
         visionEl.querySelector('.log-action').textContent = '图片解析完成';
         visionEl = null;
       }
-    } else if (['policy', 'guard', 'evidence', 'result_check'].includes(evt.type)) {
+    } else if (['policy', 'guard', 'evidence', 'retrieval_quality', 'verification', 'result_check'].includes(evt.type)) {
       logAssessment(evt);
     } else if (evt.type === 'llm_start') {
       if (modelEl) relabelModel(`第 ${modelCall} 次调用 · 生成回答`);
@@ -1003,10 +1025,10 @@ function fillToolDone(step, kind, docs) {
     docs.forEach(d => {
       const li = document.createElement('li');
       const idx = `<span class="log-result-idx">[资料${d.index}]</span>`;
-      if (kind === 'web' && d.source) {
+      if (kind === 'web' && /^https?:\/\//i.test(d.source)) {
         li.innerHTML = idx;
         const a = document.createElement('a');
-        a.href = d.source; a.target = '_blank'; a.rel = 'noopener';
+        a.href = d.source; a.target = '_blank'; a.rel = 'noopener noreferrer';
         a.textContent = _resultTitle(d, kind);
         li.appendChild(a);
         const src = document.createElement('span');
@@ -1096,6 +1118,7 @@ async function sendQuestion(scene) {
         session_id: currentSessionId,
         request_id: genId(),
         web_search_enabled: webSearchCheck.checked,
+        force_verify: verifyCheck.checked,
         images: images,
         scene: scene || '',
       }),
@@ -1148,7 +1171,7 @@ async function sendQuestion(scene) {
                 // 解析结束：thinking 恢复为"思考中…"，进入 Agent 工具循环
                 if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 思考中';
                 logVisionDone(evt.cached);
-              } else if (['policy', 'guard', 'evidence', 'result_check'].includes(evt.type)) {
+              } else if (['policy', 'guard', 'evidence', 'retrieval_quality', 'verification', 'result_check'].includes(evt.type)) {
                 if (evt.type === 'result_check') llmCalls = evt.llm_calls;
                 logAssessment(evt);
               } else if (evt.type === 'llm_start') {
@@ -1297,6 +1320,12 @@ newSessionBtn.onclick = createSession;
 
 // ---------- 初始化 ----------
 async function init() {
+  let selected = false;
+  webSearchCheck.addEventListener('change', () => { selected = true; }, {once:true});
+  fetch('/health/ready').then(r => r.json()).then(status => {
+    webSearchCheck.disabled = status.web_search_allowed === false;
+    if (!selected || webSearchCheck.disabled) webSearchCheck.checked = status.web_search_default === true;
+  }).catch(() => {});
   // 若无 session_id，先创建一个
   if (!currentSessionId) {
     const res = await fetch('/api/sessions', { method: 'POST' });
