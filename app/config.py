@@ -1,8 +1,9 @@
 """全局配置：从环境变量 / .env 文件读取，所有可调参数集中在这里。"""
 import json
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Literal
 
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -59,7 +60,17 @@ class Settings(BaseSettings):
     # 检索管线：dense=纯向量单路（默认，评测证明的最强路径）；hybrid=稠密 + BM25
     # 稀疏扩池（稀疏不改排序、只为给重排器更多候选）。见 app/services/retrieval/。
     # 注：重排关闭时 hybrid 与 dense 对 top_k 结果等价，故默认走 dense 避免无谓开销。
-    retrieval_mode: str = "dense"    # dense | hybrid
+    retrieval_mode: Literal["dense", "hybrid", "bm25", "rrf"] = "dense"    # dense | hybrid | bm25 (仅 FAQ)
+    min_cosine: float = Field(0.45, ge=-1, le=1)
+    min_term_coverage: float = Field(0.5, ge=0, le=1)
+    min_bm25: float = Field(2.0, ge=0)
+    context_tokens: int = Field(16384, ge=1024)
+    output_tokens: int = Field(2048, ge=1)
+    agent_policy: bool = True
+    query_rewrite: bool = True
+    evidence_check: bool = True
+    max_tool_calls: int = 6
+    tool_timeout_seconds: float = 20
     retrieval_candidate_k: int = 20  # 每路召回候选数（融合后的候选池大小）
 
     # 重排（Cross-Encoder）：对"全部候选池"做精排，代价是额外延迟。
@@ -86,7 +97,7 @@ class Settings(BaseSettings):
     memory_window_tokens: int = 20000  # 近轮原文累计超过此值即触发滚动压缩
     memory_target_tokens: int = 10000  # 压缩后剩余原文回落到的目标值
 
-    # 知识文件存放路径：把 HTML / TXT / Markdown 等文件放进这个目录，服务启动时自动扫描入库
+    # 数据目录，用户文档放在 knowledge/ 子目录。
     data_dir: Path = PROJECT_ROOT / "data"
 
     # FAQ 多数据源注册表：要增减 / 启停题库网站，直接编辑这个 JSON

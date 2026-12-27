@@ -5,9 +5,9 @@
 JSON 加载，不再实时抓取 GitHub；源仓库有更新时，重跑洗数脚本刷新 JSON 即可。
 
 同步逻辑沿用 indexer.py 的 manifest 模式：
-  - 用 data/faq_manifest.json 记录每道题答案的 md5 签名
+  - 用 data/faq_manifest.json 记录每道题问答、章节与来源链接的 md5 签名
   - 签名一致跳过，避免每次启动都重算 embedding（bge 向量化是 CPU 密集操作）
-  - 答案变了 → 删旧 + 重新入库
+  - 内容变了 → 在向量化成功后 upsert
   - 题被删了 → 清掉对应向量
   - faq collection 为空但 manifest 非空（被手动清过） → 全部重建
 
@@ -51,10 +51,13 @@ class FaqManifest:
         import json
 
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
+        tmp = self.path.with_suffix(".tmp")
+        tmp.write_text(
             json.dumps(self._entries, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+        tmp.replace(self.path)
 
     def get(self, faq_id: str) -> Optional[Dict[str, Any]]:
         return self._entries.get(faq_id)
@@ -124,17 +127,15 @@ def sync_faq() -> Dict[str, int]:
 
         for rec in records:
             current_ids.add(rec.faq_id)
-            new_sig = _answer_signature(rec.answer)
+            new_sig = _answer_signature(repr((rec.question, rec.answer, rec.section, rec.source_url)))
             old = None if force_rebuild else manifest.get(rec.faq_id)
 
-            # 签名一致：答案没动过，跳过重算
+            # 签名一致：问答、章节和链接没动过，跳过重算
             if old and old.get("signature") == new_sig:
                 skipped += 1
                 continue
 
             try:
-                # 答案变了或新增：先删旧向量（幂等），再重新入库
-                store.delete_faq(rec.faq_id)
                 service.ingest_faq(
                     faq_id=rec.faq_id,
                     question=rec.question,
@@ -184,4 +185,5 @@ def sync_faq() -> Dict[str, int]:
         "skipped": skipped,
         "removed": removed,
         "failed": failed,
+        "failed_sources": len(failed_sources) + int(not results),
     }

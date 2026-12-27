@@ -69,8 +69,8 @@ def make_executor(session_id: str) -> Callable[[str], Awaitable[Dict[str, Any]]]
             async for chunk in parser.stream_lookup(images, query):
                 parts.append(chunk)
         except Exception as e:
-            logger.warning("vision_lookup 异常: %s", e)
-            return {"output": f"重看截图失败: {e}"}
+            logger.warning("vision_lookup 异常: %s", type(e).__name__)
+            return {"output": "重看截图失败，请检查视觉服务配置", "error": "unavailable"}
 
         text = "".join(parts).strip()
         if not text:

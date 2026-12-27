@@ -1,4 +1,4 @@
-"""启动时自动建库：扫描 data/ 目录下的知识文件（HTML / TXT / Markdown），
+"""启动时自动建库：扫描 data/knowledge 和 data/d2l 目录下的知识文件（HTML / TXT / Markdown），
 解析 → 切片 → 向量化 → 写入 Chroma，让服务启动完成后知识库即刻可检索。
 
 HTML 文件在这里只是"知识来源"——取出正文文字参与问答，
@@ -8,11 +8,12 @@ HTML 文件在这里只是"知识来源"——取出正文文字参与问答，
   向量化比较耗时，没必要每次启动都把所有文件重算一遍。
   用 data/index_manifest.json 记录每个文件的"签名"（修改时间 + 大小）：
     - 新文件            → 入库
-    - 签名变化的文件     → 删掉旧向量，重新入库
+    - 签名变化的文件     → 先构建新版本，发布清单后清理旧版
     - 目录里已删除的文件  → 删掉对应向量
     - 其余未变化的文件    → 跳过
   另外如果发现向量库是空的（比如手动删了 data/chroma/），清单作废，全部重建。
 """
+
 import json
 import logging
 import uuid
@@ -24,31 +25,32 @@ from app.config import settings
 from app.core.vectorstore import get_vector_store
 from app.services.document_loader import SUPPORTED_EXTENSIONS
 from app.services.embedding_snapshot import get_snapshot
+from app.services.scope import tags_for
 from app.services.rag import get_rag_service
 
 logger = logging.getLogger("knowledge_indexer")
 
 
 def doc_id_for(rel_path: str) -> str:
-    """由文件相对路径生成稳定的 doc_id：同一路径永远得到同一个 id，
-    这样文件更新时可以精准定位并替换它的旧向量。"""
+    """尚未发布的文件生成离线快照时使用的稳定占位 ID。"""
     return uuid.uuid5(uuid.NAMESPACE_URL, f"roma.kb/{rel_path}").hex
 
 
 def scan_knowledge_files() -> List[Path]:
-    """递归扫描 data/ 下所有受支持的知识文件（跳过 chroma 持久化目录）。"""
-    data_dir = settings.data_dir
-    if not data_dir.exists():
-        return []
-    files: List[Path] = []
-    for path in sorted(data_dir.rglob("*")):
-        if not path.is_file():
+    """只允许显式知识目录，拒绝运行时数据及符号链接。"""
+    files = []
+    for name in ("knowledge", "d2l"):
+        root = settings.data_dir / name
+        if root.is_symlink():
             continue
-        # chroma 目录里是向量库自己的落盘文件，不能当成知识文件
-        if settings.chroma_dir in path.parents:
-            continue
-        if path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            files.append(path)
+        for path in sorted(root.rglob("*")):
+            if (
+                path.is_file()
+                and path.suffix.lower() in SUPPORTED_EXTENSIONS
+                and not path.is_symlink()
+                and path.resolve().is_relative_to(root.resolve())
+            ):
+                files.append(path)
     return files
 
 
@@ -63,16 +65,19 @@ class IndexManifest:
 
     def _save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.path.write_text(
+        temp = self.path.with_suffix(".tmp")
+        temp.write_text(
             json.dumps(self._entries, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
+
+        temp.replace(self.path)
 
     def get(self, rel_path: str) -> Optional[Dict[str, Any]]:
         return self._entries.get(rel_path)
 
     def upsert(self, rel_path: str, **fields: Any) -> None:
-        entry = self._entries.get(rel_path, {})
+        entry = self._entries.get(rel_path, {}).copy()
         entry.update(fields)
         entry["path"] = rel_path
         self._entries[rel_path] = entry
@@ -106,8 +111,7 @@ def sync_index() -> Dict[str, int]:
     store = get_vector_store()
     service = get_rag_service()
 
-    # 扫描 data/ 下所有受支持的知识文件
-    # 递归扫描所有子目录
+    # 只扫描允许的知识源目录
     files = scan_knowledge_files()
     logger.info("在 data/ 下发现 %d 个知识文件，开始同步知识库…", len(files))
 
@@ -126,33 +130,44 @@ def sync_index() -> Dict[str, int]:
         old = None if force_rebuild else manifest.get(rel)
 
         # 签名一致：文件没动过，跳过重算
-        if old and old.get("mtime_ns") == stat.st_mtime_ns and old.get("size") == stat.st_size:
+        if (
+            old
+            and "tags" in old
+            and old.get("mtime_ns") == stat.st_mtime_ns
+            and old.get("size") == stat.st_size
+        ):
             skipped += 1
             continue
 
-        doc_id = doc_id_for(rel)
+        doc_id = "rev-" + uuid.uuid4().hex
         try:
-            if old:
-                # 文件内容变了：先清掉旧向量，避免新旧片段混在一起
-                store.delete(doc_id)
+            tags = tags_for(rel)
             result = service.ingest_file(path, source=rel, doc_id=doc_id)
             manifest.upsert(
                 rel,
                 doc_id=doc_id,
                 source=rel,
+                tags=tags,
                 mtime_ns=stat.st_mtime_ns,
                 size=stat.st_size,
                 chunk_count=result["chunk_count"],
                 indexed_at=datetime.now().isoformat(timespec="seconds"),
             )
             if old:
+                store.delete(old["doc_id"])
+                get_snapshot().remove_doc(old["doc_id"])
                 updated += 1
                 logger.info("[更新] %s → %d 个片段", rel, result["chunk_count"])
             else:
                 indexed += 1
                 logger.info("[新增] %s → %d 个片段", rel, result["chunk_count"])
         except Exception as e:
-            # 单个文件失败不影响其他文件和服务启动
+            # 发布前失败只清理暂存版本。发布后清理失败由启动对账重试。
+            if load_manifest().get(rel) != manifest.get(rel):
+                manifest = load_manifest()
+            if (manifest.get(rel) or {}).get("doc_id") != doc_id:
+                store.delete(doc_id)
+                get_snapshot().remove_doc(doc_id)
             failed += 1
             logger.error("[失败] %s：%s", rel, e)
 
@@ -166,6 +181,13 @@ def sync_index() -> Dict[str, int]:
             manifest.remove(rel)
             removed += 1
             logger.info("[移除] %s（文件已从 data/ 删除）", rel)
+
+    active = {entry["doc_id"] for entry in manifest.list_all()}
+    for orphan in store.document_ids() - active:
+        if not orphan.startswith("rev-"):
+            continue
+        store.delete(orphan)
+        get_snapshot().remove_doc(orphan)
 
     logger.info(
         "知识库同步完成：新增 %d，更新 %d，跳过（未变化）%d，移除 %d，失败 %d",

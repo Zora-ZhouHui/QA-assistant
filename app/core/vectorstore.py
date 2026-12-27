@@ -77,14 +77,21 @@ class VectorStore:
             ],
         )
 
+    def document_ids(self) -> set[str]:
+        rows = self._get_collection(self.DOCS_COLLECTION).get(include=["metadatas"])
+        return {meta["doc_id"] for meta in rows["metadatas"] if meta and "doc_id" in meta}
+
     def count(self) -> int:
         """返回 docs collection 中的切片总数（启动时用来判断库是否被清空过）。"""
         return self._get_collection(self.DOCS_COLLECTION).count()
 
-    def query(self, embedding: List[float], top_k: int) -> List[Dict[str, Any]]:
+    def query(self, embedding: List[float], top_k: int, doc_ids=None) -> List[Dict[str, Any]]:
         """按向量相似度检索 docs，返回最相关的若干切片。"""
         col = self._get_collection(self.DOCS_COLLECTION)
-        result = col.query(query_embeddings=[embedding], n_results=top_k)
+        if doc_ids is not None and not doc_ids:
+            return []
+        kwargs = {"where": {"doc_id": {"$in": sorted(doc_ids)}}} if doc_ids else {}
+        result = col.query(query_embeddings=[embedding], n_results=top_k, **kwargs)
         return self._parse_docs_result(result)
 
     def delete(self, doc_id: str) -> None:
@@ -108,7 +115,7 @@ class VectorStore:
         仅作为 metadata 存储，检索后拼回 text 给 LLM 看。
         """
         col = self._get_collection(self.FAQ_COLLECTION)
-        col.add(
+        col.upsert(
             ids=[faq_id],
             # documents 是检索后返回给上游的正文，Q&A 拼一起方便 LLM 引用
             documents=[f"问：{question}\n答：{answer}"],
@@ -172,17 +179,13 @@ class VectorStore:
 
         结构统一为 {id, text, source, collection}：
           - docs：id = "doc_id:chunk_index"，text = 切片正文
-          - faq ：id = faq_id，text = 题面（稀疏侧只索引 question，
+          - faq ：id = faq_id，text = 完整问答（稀疏侧只索引 question，
                   与稠密侧"只向量化 question"的口径保持一致）
         """
         items: List[Dict[str, Any]] = []
         for name in (self.DOCS_COLLECTION, self.FAQ_COLLECTION):
             col = self._get_collection(name)
-            try:
-                res = col.get(include=["documents", "metadatas"])
-            except Exception as e:
-                print(f"iter_all {name} failed: {e}")
-                continue
+            res = col.get(include=["documents", "metadatas"])
             docs = res.get("documents") or []
             metas = res.get("metadatas") or []
             for doc, meta in zip(docs, metas):
@@ -192,6 +195,7 @@ class VectorStore:
                     items.append(
                         {
                             "id": f"{doc_id}:{ci}",
+                            "doc_id": doc_id,
                             "text": doc,
                             "source": meta.get("source", ""),
                             "collection": "docs",
@@ -201,7 +205,9 @@ class VectorStore:
                     items.append(
                         {
                             "id": meta.get("faq_id", ""),
-                            "text": meta.get("question", ""),
+                            "text": doc,
+                            "question": meta.get("question", ""),
+                            "faq_id": meta.get("faq_id", ""),
                             "source": meta.get("source_url", ""),
                             "collection": "faq",
                         }

@@ -9,7 +9,7 @@
        Answer Relevancy —— 由回答反推 3 个问题，与原问题做 bge 向量相似度取均值
   5. 结果缓存到 data/eval_generation.json，供引用层（run_citation）复用。
 
-为什么走 query_all：与生产一致（docs + faq 混合）。FAQ 的 faq 条目文本天然带答案，
+固定检索基线：使用 query_all（docs + faq 混合）。FAQ 的 faq 条目文本天然带答案，
 因此本层 Faithfulness 的基线会偏高——它衡量的是「模型有没有在此基础上再多编内容」，
 仍能暴露幻觉类回归，只是"答错且未引用"这类错误不出现在这里。
 
@@ -70,6 +70,7 @@ async def process_one(rec, query_text: str, top_k: int, store, embedder) -> Dict
         "query": query_text,
         "answer": answer,
         "context": context_text,
+        "source_count": len(items),
         "faithfulness": faithfulness(faith["supported"], faith["total"]),
         "faithfulness_supported": faith["supported"],
         "faithfulness_total": faith["total"],
@@ -89,14 +90,16 @@ def _load_paraphrases() -> Dict[str, str]:
 async def run(n: int) -> None:
     records = sample_faqs(n=n, seed=42)
     if not records:
-        print("无法加载 FAQ 数据，请确认 data/faqs.json 是否存在")
-        return
+        raise SystemExit("无法加载 FAQ 数据")
     paras = _load_paraphrases()
     store = get_vector_store()
     embedder = get_embedder()
 
+    if store.count_faq() < len(records):
+        raise SystemExit("FAQ 索引数量不足，请先检查服务就绪状态")
     print(f"生成层评测：{len(records)} 道题，生成回答并裁判打分…")
     rows: List[Dict[str, Any]] = []
+    errors = []
     failed = 0
     for rec in records:
         query_text = paras.get(rec.faq_id, rec.question)
@@ -108,11 +111,17 @@ async def run(n: int) -> None:
             )
         except Exception as e:
             failed += 1
+            errors.append(dict(faq_id=rec.faq_id, reason=type(e).__name__))
             print(f"  [skip] {rec.faq_id:<24} {e}")
 
     out = settings.data_dir / "eval_generation.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    from app.eval.report import metadata
+    report = dict(**metadata(), total=len(records), completed=len(rows),
+                  completion_rate=len(rows)/len(records), errors=errors)
+    out.with_suffix(".report.json").write_text(json.dumps(report,indent=2), encoding="utf8")
 
     f_vals = [r["faithfulness"] for r in rows if r["faithfulness_total"] > 0]
     r_vals = [r["answer_relevancy"] for r in rows]
@@ -123,6 +132,10 @@ async def run(n: int) -> None:
     print(f"Faithfulness     = {mean(f_vals) * 100:.2f}%（{len(f_vals)} 个有效样本）")
     print(f"Answer Relevancy = {mean(r_vals) * 100:.2f}%")
     print(f"\n结果已缓存到 {out}，供 run_citation 复用")
+
+
+    if failed or not rows:
+        raise SystemExit("生成评测不完整，缓存只含成功样本")
 
 
 def main() -> None:

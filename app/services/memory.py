@@ -30,6 +30,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.core.budget import estimate
 from app.core.contracts import SessionMemory
 from app.core.llm import get_llm_client
 
@@ -76,7 +77,7 @@ class MemoryService:
         d = self._dir(session_id)
 
         summary_file = d / "summary.md"
-        running_summary = summary_file.read_text(encoding="utf-8") if summary_file.exists() else ""
+        running_summary = summary_file.read_text(encoding="utf-8")[-1500:] if summary_file.exists() else ""
         messages = self._read_jsonl(d / "messages.jsonl")
         return SessionMemory(messages=messages, running_summary=running_summary)
 
@@ -167,7 +168,10 @@ class MemoryService:
             return
 
         # 1) 没超阈值，不动
-        if self._estimate_tokens(mem.messages) <= settings.memory_window_tokens:
+        # 同时受模型可用输入预算限制，避免历史被持续裁剪却永远达不到压缩阈值。
+        capacity = settings.context_tokens - settings.output_tokens
+        if (self._estimate_tokens(mem.messages) <= settings.memory_window_tokens
+                and estimate(mem.messages) <= capacity // 2):
             return
 
         # 2) 从最老开始取出，直到剩余回落到 target 以下；至少保留最近 2 条
@@ -175,9 +179,13 @@ class MemoryService:
         to_compress: List[Dict[str, str]] = []
         while (
             remaining
-            and self._estimate_tokens(remaining) > settings.memory_target_tokens
+            and (self._estimate_tokens(remaining) > settings.memory_target_tokens
+                 or estimate(remaining) > capacity // 3)
             and len(remaining) > 2
         ):
+            # 每轮最多压缩一批。只移除确实送入摘要模型的原文。
+            if estimate(to_compress + remaining[:1]) > capacity // 2:
+                break
             to_compress.append(remaining.pop(0))
 
         if not to_compress:
@@ -193,12 +201,20 @@ class MemoryService:
             return
 
         # 4) 写回：摘要 append 到 summary.md，messages.jsonl 重写为剩余部分
+        # 单进程事件循环：等待期间可能追加、删除或另一次压缩已经提交。
+        if not (settings.sessions_dir / session_id / "messages.jsonl").exists():
+            return
+        latest = self.load(session_id)
+        if latest.running_summary != mem.running_summary or latest.messages[:len(mem.messages)] != mem.messages:
+            return
+        remaining.extend(latest.messages[len(mem.messages):])
         self._append_summary(session_id, summary)
         self._rewrite_messages(session_id, remaining)
 
     async def _compress_llm(self, transcript: str, existing_summary: str) -> str:
         """调用 LLM 把对话片段压成摘要。复用 stream_chat，非流式收集。"""
         messages: List[Dict[str, str]] = []
+        existing_summary = existing_summary[-1500:]
         if existing_summary:
             messages.append({
                 "role": "system",
@@ -206,6 +222,8 @@ class MemoryService:
             })
         messages.append({"role": "user", "content": COMPRESS_PROMPT.format(transcript=transcript)})
 
+        if estimate(messages) + settings.output_tokens > settings.context_tokens:
+            return ""
         parts: List[str] = []
         async for token in get_llm_client().stream_chat(messages):
             parts.append(token)
@@ -240,7 +258,10 @@ class MemoryService:
         """压缩后重写 messages.jsonl，只保留窗口内的近轮原文。"""
         mf = self._dir(session_id) / "messages.jsonl"
         lines = [json.dumps(m, ensure_ascii=False) for m in remaining]
-        mf.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+        tmp = mf.with_suffix(".tmp")
+        tmp.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+
+        tmp.replace(mf)
 
     # ---------- 会话列表 / 删除 ----------
     def list_sessions(self) -> List[Dict[str, str]]:

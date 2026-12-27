@@ -17,6 +17,7 @@
 用法（需 LLM_API_KEY 与 VISION_MODEL）：
     python -m app.eval.run_vision
 """
+
 import argparse
 import asyncio
 import base64
@@ -26,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List
 
 from app.config import settings
-from app.eval.judge import judge_fact_coverage
+from app.eval.judge import judge_fact_coverage, parse_json
 from app.services.vision import SCENES, get_vision_parser
 
 
@@ -37,11 +38,23 @@ def _to_data_url(path: Path) -> str:
     return f"data:image/{suffix};base64,{b64}"
 
 
+def field_scores(parsed, expected):
+    """只比较有标注的字段。显式 null 表示图片中不可见。"""
+    if not expected:
+        return {}
+    try:
+        obj = parse_json(parsed)
+    except ValueError:
+        obj = None
+    return {
+        k: isinstance(obj, dict) and k in obj and obj[k] == value for k, value in expected.items()
+    }
+
+
 async def run() -> None:
     dataset_path = settings.data_dir / "vision_eval.json"
     if not dataset_path.exists():
-        print("未找到 data/vision_eval.json，请先准备视觉评测集")
-        return
+        raise SystemExit("未找到 data/vision_eval.json")
     rows = json.loads(dataset_path.read_text(encoding="utf-8"))
     print(f"视觉解析评测：{len(rows)} 个样本，逐条解析 + 事实覆盖判定…")
 
@@ -58,7 +71,8 @@ async def run() -> None:
             scene = row.get("scene", "")
             facts = row.get("gold_facts") or []
             img_path = settings.data_dir / row.get("image", "")
-            if scene not in SCENES or not facts or not img_path.exists():
+            fields = row.get("gold_fields") or {}
+            if scene not in SCENES or not (facts or fields) or not img_path.is_file():
                 failed += 1
                 print(f"  [skip] {sid:<16} 样本定义非法（场景/事实点/图片缺失）")
                 continue
@@ -70,14 +84,14 @@ async def run() -> None:
                 parsed = "".join(parts).strip()
                 if not parsed:
                     raise ValueError("解析结果为空")
-                judged = await judge_fact_coverage(parsed, facts)
+                judged = await judge_fact_coverage(parsed, facts) if facts else []
             except Exception as e:
                 failed += 1
                 print(f"  [skip] {sid:<16} {e}")
                 continue
 
             covered = sum(1 for j in judged if j["covered"])
-            recall = covered / len(judged)
+            recall = covered / len(judged) if judged else None
             samples.append(
                 {
                     "id": sid,
@@ -87,37 +101,33 @@ async def run() -> None:
                     "facts": judged,
                     "covered": covered,
                     "total": len(judged),
-                    "recall": round(recall, 4),
+                    "recall": round(recall, 4) if judged else None,
+                    "fields": field_scores(parsed, fields),
                 }
             )
-            print(f"  [ok ] {sid:<16} scene={scene:<15} recall={recall:.2f} ({covered}/{len(judged)})")
+            print(f"  [ok ] {sid:<16} scene={scene:<15} recall={recall} ({covered}/{len(judged)})")
     finally:
         settings.vision_cache_enabled = cache_was
 
     if not samples:
-        print("\n没有成功样本，无法聚合")
-        return
+        raise SystemExit("没有成功样本，无法聚合")
 
     # micro：全量事实点口径；macro：按样本平均
-    micro = sum(s["covered"] for s in samples) / sum(s["total"] for s in samples)
-    macro = sum(s["recall"] for s in samples) / len(samples)
-
-    per_scene: Dict[str, Dict[str, Any]] = {}
-    for s in samples:
+    exact = [ok for s in samples for ok in s["fields"].values()]
+    field_accuracy = sum(exact) / len(exact) if exact else None
+    scored = [s for s in samples if s["total"]]
+    micro = sum(s["covered"] for s in scored) / sum(s["total"] for s in scored) if scored else None
+    macro = sum(s["recall"] for s in scored) / len(scored) if scored else None
+    print(f"成功 {len(samples)}，失败 {failed}，字段准确率 {field_accuracy}")
+    print(f"Fact Recall micro={micro}, macro={macro}")
+    per_scene = {}
+    for s in scored:
         agg = per_scene.setdefault(s["scene"], {"samples": 0, "covered": 0, "total": 0})
         agg["samples"] += 1
         agg["covered"] += s["covered"]
         agg["total"] += s["total"]
-
-    print("\n" + "=" * 60)
-    print("视觉解析层离线评测结果（Fact Recall）")
-    print("=" * 60)
-    print(f"样本：{len(samples)} 成功 / {failed} 失败（跳过）")
-    print(f"Fact Recall (micro) = {micro * 100:.2f}%")
-    print(f"Fact Recall (macro) = {macro * 100:.2f}%")
     for scene, agg in per_scene.items():
-        r = agg["covered"] / agg["total"]
-        print(f"  {scene:<16} n={agg['samples']:<3} recall={r * 100:.2f}% ({agg['covered']}/{agg['total']})")
+        print(scene, agg)
 
     # 落盘：供横向对比不同视觉模型 / 提示词版本的历次结果
     out_dir = settings.data_dir / "eval_runs"
@@ -130,8 +140,9 @@ async def run() -> None:
                 "vision_model": settings.vision_model,
                 "samples": samples,
                 "failed": failed,
-                "micro": round(micro, 4),
-                "macro": round(macro, 4),
+                "field_accuracy": field_accuracy,
+                "micro": micro,
+                "macro": macro,
                 "per_scene": per_scene,
             },
             ensure_ascii=False,
@@ -140,6 +151,9 @@ async def run() -> None:
         encoding="utf-8",
     )
     print(f"\n详细结果已保存：{out_path}")
+
+    if failed:
+        raise SystemExit("部分视觉样本失败")
 
 
 def main() -> None:

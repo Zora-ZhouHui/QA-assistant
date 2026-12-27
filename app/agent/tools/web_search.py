@@ -42,12 +42,8 @@ async def run_web_search(arguments: str) -> Dict[str, Any]:
 
     try:
         results = await get_search_provider().search(query)
-    except SearchError as e:
-        return {
-            "output": f"联网搜索失败：{e}。请基于你已有的知识回答用户，"
-            "并明确说明未能联网核实、信息可能不是最新的。",
-            "web_results": [],
-        }
+    except SearchError:
+        return {"error": "unavailable", "output": "检索服务不可用，请说明限制。"}
 
     if not results:
         return {

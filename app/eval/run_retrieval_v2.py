@@ -14,6 +14,9 @@
     python -m app.eval.run_retrieval_v2 --top-k 4             # 评测
 """
 import argparse
+import hashlib
+from app.eval.report import metadata
+from app.services.retrieval.faq_bm25 import faq_index
 import json
 import math
 import time
@@ -56,10 +59,13 @@ def build_retrieve_fn(
     """按 --pipeline 选择检索路径，返回"query → 有序 faq_id 列表"的闭包。
 
     dense          —— 改造前的纯向量单路（基线，用于对照）
-    hybrid         —— 稠密 + BM25，RRF 融合，不重排
+    hybrid         —— 稠密 + BM25 扩池，不重排
     hybrid_rerank  —— 在上者基础上加 Cross-Encoder 重排
     三档跑同一评测集，才能把"融合"与"重排"各自的净贡献隔离出来。
     """
+    if pipeline == "bm25":
+        index = faq_index()
+        return lambda query: [r["id"] for r in index.search(query, top_k)]
     if pipeline == "dense":
         def fn(query: str) -> List[str]:
             vec = embedder.embed_query(query)
@@ -73,8 +79,10 @@ def build_retrieve_fn(
 
     def fn(query: str) -> List[str]:
         items = retriever.retrieve(
-            query, top_k, collections=("faq",), mode="hybrid", use_rerank=use_rerank
+            query, top_k, collections=("faq",), mode="rrf" if pipeline == "rrf" else "hybrid", use_rerank=use_rerank
         )
+        if use_rerank and any("rerank_score" not in it for it in items):
+            raise RuntimeError("重排不可用，拒绝将降级结果写为重排实验")
         return [it.get("faq_id") or it.get("id", "") for it in items]
 
     return fn
@@ -155,7 +163,8 @@ def summarize(
         for key in ("recall", "hit", "mrr", "rank1", "ndcg"):
             acc[key].append(r[key])
 
-        disc.append(negative_discrimination(s, r["pred_ids"]))
+        if s.get("negatives"):
+            disc.append(negative_discrimination(s, r["pred_ids"]))
         if r["gold"] in r["pred_ids"]:
             gold_ranks.append(r["pred_ids"].index(r["gold"]) + 1)
         else:
@@ -165,15 +174,15 @@ def summarize(
         surfaced_negs += sum(1 for n in s.get("negatives", []) if n in r["pred_ids"])
 
         # 单选题选对率（仅对带负例的样本）
-        pa = pick_one_score(s, faq_questions, embedder)
+        pa = pick_one_score(s, faq_questions, embedder) if embedder else None
         if pa is not None:
             pick.append(pa)
 
     return {
         "n": len(samples),
         **{key: mean(v) for key, v in acc.items()},
-        "discrimination": mean(disc),
-        "pick_one": mean(pick),
+        "discrimination": mean(disc) if disc else None,
+        "pick_one": mean(pick) if pick else None,
         "gold_rank_mean": mean(gold_ranks),
         "latency_mean_ms": mean(latencies),
         "latency_p95_ms": _p95(latencies),
@@ -217,9 +226,9 @@ def main() -> None:
     parser.add_argument("--top-k", type=int, default=settings.top_k, help="报告的最大 K")
     parser.add_argument(
         "--pipeline",
-        choices=["dense", "hybrid", "hybrid_rerank"],
+        choices=["bm25", "dense", "rrf", "hybrid", "hybrid_rerank"],
         default="dense",
-        help="检索路径：dense=改造前基线；hybrid=+BM25 融合；hybrid_rerank=+重排",
+        help="检索路径：bm25=纯关键词；dense=改造前基线；hybrid=+BM25 融合；hybrid_rerank=+重排",
     )
     parser.add_argument(
         "--json-out",
@@ -233,29 +242,37 @@ def main() -> None:
         default=str(settings.data_dir / "eval_retrieval_set.json"),
         help="评测集缓存文件（默认 data/eval_retrieval_set.json）",
     )
+    parser.add_argument("--smoke", type=int, help="从 FAQ 抽取 N 道原题，只验证链路")
     args = parser.parse_args()
+    if args.smoke is not None and args.smoke <= 0:
+        parser.error("自检样本数必须为正")
+    if args.top_k < 1:
+        parser.error("K 必须为正")
 
     set_path = Path(args.set)
-    if not set_path.exists():
-        print("评测集不存在：", set_path)
-        print("请先运行：python -m app.eval.build_retrieval_set --n 50 --seed 42")
-        return
-
-    with open(set_path, encoding="utf-8") as f:
-        samples = json.load(f)
-    if not samples:
-        print("评测集为空。")
-        return
-
-    store = get_vector_store()
-    n_pool = store.count_faq()
+    if args.smoke is not None:
+        from app.eval.dataset import sample_faqs
+        samples = [dict(faq_id=r.faq_id, query=r.question, level="smoke")
+                   for r in sample_faqs(max(0, args.smoke))]
+    else:
+        if not set_path.is_file():
+            parser.error("缺少评测集，请先运行 build_retrieval_set 或使用 --smoke 20")
+        samples = json.loads(set_path.read_text(encoding="utf-8"))
     faq_questions = {r.faq_id: r.question for r in load_all_faqs()}
-    embedder = get_embedder()
+    if not samples or any(s.get("faq_id") not in faq_questions or not s.get("query")
+                          or s.get("level") not in {"L1","L2","L3","L4","smoke"} for s in samples):
+        parser.error("评测集为空、格式错误或与题库不匹配")
+    store = None if args.pipeline == "bm25" else get_vector_store()
+    n_pool = store.count_faq() if store else len(faq_index().records)
+    if n_pool != len(faq_questions):
+        parser.error("向量库与 FAQ 数量不一致，请检查入库状态")
+    embedder = get_embedder() if store else None
     # 预热稀疏索引：把 BM25 构建耗时排除在逐条检索延迟之外（否则首条会异常高）
-    if args.pipeline != "dense":
+    if args.pipeline not in ("dense","bm25"):
         from app.services.retrieval import get_retriever
 
-        get_retriever().ensure_sparse()
+        if not get_retriever().ensure_sparse():
+            parser.error("缺少稀疏索引")
     retrieve_fn = build_retrieve_fn(args.pipeline, args.top_k, store, embedder)
 
     by_level: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -270,7 +287,9 @@ def main() -> None:
     print("=" * 60)
     print("检索层评测 v2（判别力版）")
     print("=" * 60)
-    print(f"评测集：{len(samples)} 条（每道 gold 题 L1/L2/L3/L4 各 1 条）")
+    print(f"评测集：{len(samples)} 条")
+    if "L3" in by_level:
+        print("L3 复用 L1 问法，只增加难负例判别")
     print(f"FAQ 库总量 N={n_pool}，检索 K={args.top_k}，检索路径={args.pipeline}")
     print()
 
@@ -279,11 +298,12 @@ def main() -> None:
     print(f"    Recall@1         = {_fmt_pct(base['rank1'])}   （=1/{n_pool}）")
     print(f"    Recall@{args.top_k}   = {_fmt_pct(base['recall'])}   （={args.top_k}/{n_pool}）")
     print(f"    nDCG@{args.top_k}    = {_fmt_pct(base['ndcg'])}")
-    print(f"    单选选对率（{pick_size}选1）= {_fmt_pct(base['pick_one'])}   （=1/{pick_size}）")
+    if neg_counts and embedder:
+        print(f"    单选选对率（{pick_size}选1）= {_fmt_pct(base['pick_one'])}   （=1/{pick_size}）")
     print()
 
     level_results: Dict[str, Dict[str, Any]] = {}
-    for level, title in [("L1", "同义改写"), ("L2", "口语化"), ("L3", "难负例"), ("L4", "激进改写")]:
+    for level, title in [("smoke", "原题自检，不代表泛化能力"), ("L1", "同义改写"), ("L2", "口语化"), ("L3", "难负例"), ("L4", "激进改写")]:
         if level not in by_level:
             continue
         res = summarize(by_level[level], args.top_k, retrieve_fn, faq_questions, embedder)
@@ -293,8 +313,9 @@ def main() -> None:
         print(f"    Recall@{args.top_k}   = {_fmt_pct(res['recall'])}")
         print(f"    MRR            = {_fmt_pct(res['mrr'])}")
         print(f"    nDCG@{args.top_k}    = {_fmt_pct(res['ndcg'])}")
-        if level in ("L3", "L4"):
-            print(f"    单选选对率     = {_fmt_pct(res['pick_one'])}"
+        if level in ("L3", "L4") and res["discrimination"] is not None:
+            if res["pick_one"] is not None:
+                print(f"    独立向量单选率 = {_fmt_pct(res['pick_one'])}"
                   f"（{pick_size} 选 1，随机基线 {_fmt_pct(base['pick_one'])}）")
             print(f"    负例判别率     = {_fmt_pct(res['discrimination'])}"
                   f"（gold 压过全部近邻干扰项的比例）")
@@ -305,20 +326,21 @@ def main() -> None:
         print()
 
     print("【判别力小结】")
-    print(f"  随机基线 Recall@1 = {_fmt_pct(base['rank1'])}；"
-          f"单选基线 = {_fmt_pct(base['pick_one'])}——真实系统越远离该值，评测越有区分度。")
+    print(f"  随机基线 Recall@1 = {_fmt_pct(base['rank1'])}")
     if "L1" in level_results and "L4" in level_results:
         l1 = level_results["L1"]["rank1"]
         l4 = level_results["L4"]["rank1"]
         print(f"  L1 软改写 Recall@1 {_fmt_pct(l1)} → L4 激进改写 Recall@1 {_fmt_pct(l4)}"
               f"（落差 {_fmt_pct(l1 - l4)}，落差越大评测越能拉开难度）")
-    if "L4" in level_results:
+    if "L4" in level_results and level_results["L4"]["pick_one"] is not None:
         lift = level_results["L4"]["pick_one"] / base["pick_one"] if base["pick_one"] else 0.0
         print(f"  L4 单选选对率 {_fmt_pct(level_results['L4']['pick_one'])}"
               f"相对随机基线提升：{lift:.1f}x")
 
     if args.json_out:
         out = {
+            **metadata(),
+            "set_sha256": hashlib.sha256(json.dumps(samples, sort_keys=True).encode()).hexdigest(),
             "pipeline": args.pipeline,
             "top_k": args.top_k,
             "n_pool": n_pool,

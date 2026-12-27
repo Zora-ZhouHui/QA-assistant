@@ -69,6 +69,8 @@ async def judge_faithfulness(answer: str, context_text: str) -> Dict[str, Any]:
     supported = 0
     total = 0
     for c in claims:
+        if not isinstance(c, dict) or type(c.get("supported")) is not bool:
+            raise ValueError("无效的忠实度裁判结果")
         if isinstance(c, dict) and c.get("statement") is not None:
             total += 1
             if c.get("supported"):
@@ -147,6 +149,8 @@ async def judge_fact_coverage(parsed_text: str, facts: List[str]) -> List[Dict[s
     if not isinstance(rows, list):
         raise ValueError(f"fact_coverage 裁判返回的不是数组：{rows!r}")
     # 裁判可能漏判/多判：以 gold 事实点为准对齐，漏判记 covered=False（保守口径）
+    if not rows or any(not isinstance(r, dict) or type(r.get("covered")) is not bool for r in rows):
+        raise ValueError("视觉裁判判定无效")
     by_fact = {
         str(r.get("fact", "")).strip(): bool(r.get("covered"))
         for r in rows if isinstance(r, dict)
