@@ -121,12 +121,12 @@ class Checks(unittest.TestCase):
                 "eval_runs/report.md",
                 "chroma/log.txt",
                 "faq_cache/item.md",
-                "docs/guide.md",
+                "knowledge/guide.md",
             ):
                 file = root / name
                 file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text("test", encoding="utf8")
-            self.assertEqual(scan_knowledge_files(), [root / "docs/guide.md"])
+            self.assertEqual(scan_knowledge_files(), [root / "knowledge/guide.md"])
 
     def test_missing_index(self):
         with (

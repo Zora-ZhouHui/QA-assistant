@@ -127,7 +127,7 @@ def rebuild_snapshot(output_path: Optional[Path] = None) -> Path:
     # 函数内导入，避免 rag → snapshot → indexer → rag 的循环导入
     from app.services.document_loader import load_text
     from app.services.faq_loader import load_all_faqs
-    from app.services.indexer import doc_id_for, scan_knowledge_files
+    from app.services.indexer import doc_id_for, load_manifest, scan_knowledge_files
     from app.services.splitter import split_text
 
     snapshot = get_snapshot()
@@ -136,11 +136,12 @@ def rebuild_snapshot(output_path: Optional[Path] = None) -> Path:
     snapshot.clear()
 
     # 1. 知识文件：解析 → 切片（纯本地操作，很快）
+    manifest = load_manifest()
     for path in scan_knowledge_files():
         rel = path.relative_to(settings.data_dir).as_posix()
         text = load_text(path)
         chunks = split_text(text, settings.chunk_size, settings.chunk_overlap)
-        snapshot.replace_doc(doc_id_for(rel), rel, chunks, persist=False)
+        snapshot.replace_doc((manifest.get(rel) or {}).get("doc_id",doc_id_for(rel)), rel, chunks, persist=False)
 
     # 2. FAQ：从洗数 JSON 加载，只记录被向量化的 question
     try:

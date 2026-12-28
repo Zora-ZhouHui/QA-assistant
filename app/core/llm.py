@@ -95,11 +95,12 @@ class LLMClient:
         }
         if tools:
             kwargs["tools"] = tools
+        kwargs["max_tokens"] = settings.output_tokens
         budget = current_budget.get()
         if budget:
             cap = await budget.reserve(model_id)
             if cap is not None:
-                kwargs["max_tokens"] = cap
+                kwargs["max_tokens"] = min(cap,settings.output_tokens)
         finish = None
 
         # 流式 tool_calls 分片拼装：index → {id, name, arguments 增量累加}

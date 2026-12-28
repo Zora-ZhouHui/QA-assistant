@@ -181,7 +181,7 @@ flowchart TD
 | 截图字段 | 明确行列号语义后，四字段全对从 20/24 提升至 24/24，另一模板留出组 12/12 | 验证状态码、URL、文件和行号提取，修复方案需另行评估 |
 | 并发运行 | 10 并发、三轮本机回环实验，完成延迟 P95 的中位数从 1,496 ms 降至 918 ms | 实验使用模拟模型、真实 HTTP 和 SSE，未启用检索，仅反映运行时开销 |
 
-[实验设计与复测](docs/reliability.md) · [路由、检索与并发记录](docs/runtime-results.md) · [截图和预算实验](docs/vision-budget.md)
+[知识目录迁移与对照评测](docs/upgrade.md) · [实验设计与复测](docs/reliability.md) · [路由、检索与并发记录](docs/runtime-results.md) · [截图和预算实验](docs/vision-budget.md)
 
 ## 快速上手
 

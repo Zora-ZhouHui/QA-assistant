@@ -11,6 +11,7 @@ from typing import Dict, List
 from sqlalchemy import delete, insert, select, update
 
 from app.config import settings
+from app.core.context import estimate
 from app.core.contracts import SessionMemory
 from app.core.llm import get_llm_client
 from app.services.database import (
@@ -222,7 +223,9 @@ class MemoryService:
             return
 
         # 1) 没超阈值，不动
-        if self._estimate_tokens(mem.messages) <= settings.memory_window_tokens:
+        capacity = settings.context_tokens - settings.output_tokens
+        if (self._estimate_tokens(mem.messages) <= settings.memory_window_tokens
+                and estimate(mem.messages) <= capacity // 2):
             return
 
         # 2) 从最老开始取出，直到剩余回落到 target 以下；至少保留最近 2 条
@@ -230,9 +233,12 @@ class MemoryService:
         to_compress: List[Dict[str, str]] = []
         while (
             remaining
-            and self._estimate_tokens(remaining) > settings.memory_target_tokens
+            and (self._estimate_tokens(remaining) > settings.memory_target_tokens
+                 or estimate(remaining) > capacity // 3)
             and len(remaining) > 2
         ):
+            if estimate(to_compress + remaining[:2]) > capacity // 2:
+                break
             to_compress.append(remaining.pop(0))
             if len(remaining) > 2 and remaining[0]["role"] == "assistant":
                 to_compress.append(remaining.pop(0))
@@ -274,6 +280,8 @@ class MemoryService:
             )
         messages.append({"role": "user", "content": COMPRESS_PROMPT.format(transcript=transcript)})
 
+        if estimate(messages) + settings.output_tokens > settings.context_tokens:
+            return ""
         parts: List[str] = []
         async for token in get_llm_client().stream_chat(messages):
             parts.append(token)

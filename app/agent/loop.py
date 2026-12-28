@@ -97,6 +97,8 @@ class AgentService:
         images: list[str] | None = None,
         scene: str = "",
         force_verify: bool = False,
+        baseline: bool = False,
+        scope=None,
     ) -> AsyncGenerator[dict, None]:
         executors = TOOL_EXECUTORS.copy()
         if session_id and await get_memory_service().last_images(session_id, exists_only=True):
@@ -108,6 +110,7 @@ class AgentService:
         config = {"recursion_limit": max(25, 6 * settings.search_max_rounds + 8)}
         initial = dict(
             force_verify=force_verify,
+            baseline=baseline, scope=scope or {},
             scene=scene if images else "",
             question=question,
             web=web_search_enabled,

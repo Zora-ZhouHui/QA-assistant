@@ -77,14 +77,21 @@ class VectorStore:
         if obsolete:
             col.delete(ids=sorted(obsolete))
 
+    def document_ids(self):
+        rows = self._get_collection(self.DOCS_COLLECTION).get(include=["metadatas"])
+        return {meta["doc_id"] for meta in rows["metadatas"] if meta and "doc_id" in meta}
+
     def count(self) -> int:
         """返回 docs collection 中的切片总数（启动时用来判断库是否被清空过）。"""
         return self._get_collection(self.DOCS_COLLECTION).count()
 
-    def query(self, embedding: List[float], top_k: int) -> List[Dict[str, Any]]:
+    def query(self, embedding: List[float], top_k: int, doc_ids=None) -> List[Dict[str, Any]]:
         """按向量相似度检索 docs，返回最相关的若干切片。"""
         col = self._get_collection(self.DOCS_COLLECTION)
-        result = col.query(query_embeddings=[embedding], n_results=top_k)
+        if doc_ids is not None and not doc_ids:
+            return []
+        kwargs = {"where": {"doc_id": {"$in": sorted(doc_ids)}}} if doc_ids else {}
+        result = col.query(query_embeddings=[embedding], n_results=top_k, **kwargs)
         return self._parse_docs_result(result)
 
     def delete(self, doc_id: str) -> None:
@@ -132,15 +139,8 @@ class VectorStore:
 
     # ---------- 综合检索 ----------
     def query_all(self, embedding, top_k, collections=None):
-        """Online and offline dense queries share ranking and propagate storage failures."""
-        groups = ("docs", "faq") if collections is None else collections
-        rows = []
-        if "docs" in groups:
-            rows.extend(self.query(embedding, top_k))
-        if "faq" in groups:
-            rows.extend(self.query_faq(embedding, top_k))
-        rows.sort(key=lambda item: item["score"], reverse=True)
-        return rows[:top_k]
+        from app.services.retrieval.dense import DenseRetriever
+        return DenseRetriever(self).retrieve(embedding, top_k, collections)
 
     # ---------- 全量读取：供稀疏检索（BM25）建索引 ----------
     def iter_all(self) -> List[Dict[str, Any]]:
@@ -164,6 +164,7 @@ class VectorStore:
                     items.append(
                         {
                             "id": f"{doc_id}:{ci}",
+                            "doc_id": doc_id,
                             "text": doc,
                             "source": meta.get("source", ""),
                             "collection": "docs",

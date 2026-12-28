@@ -41,3 +41,15 @@ class FAQIndex:
 @lru_cache
 def faq_index():
     return FAQIndex()
+
+
+def term_coverage(query, question):
+    """只用于纯 BM25 路径，向量召回不强制字面重合。"""
+    from app.services.retrieval.sparse import _tokenize
+
+    noise = set("的 了 呢 吗 吧 在 有 是 谁 怎么 什么 为什么 如何 多少 需要 哪些 解释 一下 介绍 请 一个 这个 那个 请问 和 与 什么时候".split())
+    terms = set(_tokenize(query)) - noise
+    if not terms:
+        return 0.0
+    matched = terms.intersection(_tokenize(question))
+    return len(matched) / len(terms)

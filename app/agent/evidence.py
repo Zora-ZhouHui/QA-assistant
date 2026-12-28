@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.agent.routing import internal_question
+from app.core.context import fit
 
 
 def complex_question(q):
@@ -46,7 +47,7 @@ async def judge(llm, instruction, data, usage, schema):
         dict(role="user", content=json.dumps(data, ensure_ascii=False)),
     ]
     parts = []
-    async for event in llm.stream_chat_with_tools(messages, tools=None):
+    async for event in llm.stream_chat_with_tools(fit(messages), tools=None):
         if event["type"] == "token":
             parts.append(event["content"])
         elif event["type"] == "tool_calls":

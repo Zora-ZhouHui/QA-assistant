@@ -39,7 +39,7 @@ def search_text(query):
     ).strip()
 
 
-def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False):
+def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False, explicit_only=False):
     original = text
     text = re.sub(r"\s+", "", text)
     local_only = re.search(r"(?:仅|只)(?:能)?" + _LOCAL, text, re.I)
@@ -73,6 +73,8 @@ def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False):
         required.append("vision_lookup")
     if required:
         return TaskPolicy(web, tuple(required), kb=kb, reason="explicit")
+    if explicit_only:
+        return TaskPolicy(web, (), kb=kb)
     if not screenshot:
         task = intent(original)
         if task == "direct":
@@ -96,9 +98,26 @@ def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False):
     return TaskPolicy(web, (), kb=kb)
 
 
+_FOLLOW = re.compile(
+    r"^(?:那|它|这个|这种|该|上述|他|还有呢|继续|为什么呢|具体呢|前者|后者|换成|如果换|再说|第二个|分别呢)|^(?:iOS|Android|Web|v[\d.]+)呢",
+    re.I,
+)
+
+
 def contextual_query(query, memory):
-    if settings.query_rewrite and memory and re.match(r"^(那|它|这个|上述|他|还有呢)", query):
-        for m in reversed(memory.messages):
-            if m["role"] == "user" and isinstance(m["content"], str):
-                return m["content"][:180] + " " + query
-    return query
+    current = search_text(query)
+    if not settings.query_rewrite or not memory or not _FOLLOW.search(current):
+        return query
+    turns = []
+    for m in reversed(memory.messages):
+        if m["role"] != "user" or not isinstance(m["content"], str):
+            continue
+        text = search_text(m["content"])
+        if not text or text == current:
+            continue
+        turns.append(text[:240])
+        if not _FOLLOW.search(text) or len(turns) == 3:
+            break
+    if not turns:
+        return query
+    return " ".join([*reversed(turns), current])

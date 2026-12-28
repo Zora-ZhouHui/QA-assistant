@@ -33,7 +33,7 @@ async def grade(record, answer):
     return scores
 
 
-async def evaluate(client, record, query, judge=grade):
+async def evaluate(client, record, query, judge=grade, *, baseline=False):
     row = dict(
         faq_id=record.faq_id,
         query=query,
@@ -45,7 +45,9 @@ async def evaluate(client, record, query, judge=grade):
         cost=None,
     )
     started = time.perf_counter()
-    payload = dict(question=query, session_id=uuid.uuid4().hex, web_search_enabled=False)
+    payload = dict(
+        baseline=baseline, question=query, session_id=uuid.uuid4().hex, web_search_enabled=False
+    )
     try:
         async with client.stream("POST", "/api/chat", json=payload) as response:
             response.raise_for_status()
@@ -56,6 +58,9 @@ async def evaluate(client, record, query, judge=grade):
                 kind = event["type"]
                 if kind in {"guard", "search_failed", "evidence", "policy", "kb_searching", "retrieval_quality", "verification"}:
                     row["trace"].append(event)
+                    if kind == "policy" and baseline and event.get("strategy") != "single":
+                        row["error"] = "unsupported_baseline"
+                        return row
                 if kind == "error":
                     row["error"] = event.get("code", "server_error")
                     return row
@@ -74,6 +79,9 @@ async def evaluate(client, record, query, judge=grade):
             else:
                 row["error"] = "missing_done"
                 return row
+        if baseline and not any(e["type"] == "policy" for e in row["trace"]):
+            row["error"] = "missing_strategy"
+            return row
         if not row["answer"].strip() or "check" not in row:
             row["error"] = "incomplete_stream"
             return row
@@ -85,8 +93,10 @@ async def evaluate(client, record, query, judge=grade):
 
     row["tool_ok"] = set(row["tools"]) == {"kb_search"}
     row["gold_hit"] = record.faq_id in row["hits"]
-    row["gold_cited"] = any(1 <= i <= len(row["hits"]) and row["hits"][i-1] == record.faq_id
-                            for i in row["check"].get("cited", []))
+    row["gold_cited"] = any(
+        1 <= i <= len(row["hits"]) and row["hits"][i - 1] == record.faq_id
+        for i in row["check"].get("cited", [])
+    )
     try:
         row.update(await judge(record, row["answer"]))
     except Exception as exc:
@@ -140,10 +150,13 @@ async def run(args):
         raise SystemExit("需要非空样本")
     async with httpx.AsyncClient(base_url=args.url, timeout=120, trust_env=False) as client:
         health = (await client.get("/health/ready")).raise_for_status().json()
-        rows = []
-        for record in records:
+        rows, single = [], []
+        for i, record in enumerate(records):
             query = ("" if args.natural else "请根据知识库回答：") + record.question
-            rows.append(await evaluate(client, record, query))
+            # 交替先后顺序，避免一组总是预热另一组的缓存。
+            for baseline in [False] if not args.compare else [bool(i % 2), not bool(i % 2)]:
+                target = single if baseline else rows
+                target.append(await evaluate(client, record, query, baseline=baseline))
     summary = summarize(rows)
     report = dict(
         **metadata(),
@@ -153,18 +166,39 @@ async def run(args):
         summary=summary,
         rows=rows,
     )
+    if single:
+        report["single"] = dict(summary=summarize(single), rows=single)
+        other = report["single"]["summary"]
+        report["agent_minus_single"] = {
+            k: summary[k] - other[k]
+            for k in (
+                "task_success",
+                "gold_cited",
+                "correctness",
+                "completeness",
+                "p95_ms",
+                "mean_ttft_ms",
+                "cost_per_success",
+            )
+            if summary.get(k) is not None and other.get(k) is not None
+        }
+        print("single", json.dumps(report["single"]["summary"], indent=2))
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf8")
     print(json.dumps(summary, indent=2))
-    if len(rows) != summary["counts"].get("graded"):
+    if any(r["status"] != "graded" for r in rows + single):
         raise SystemExit("存在请求或裁判失败，详见报告")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--compare", action="store_true", help="同题对照单次检索与 Agent")
     parser.add_argument("--natural", action="store_true", help="不指定工具，测试 FAQ 自主检索")
     parser.add_argument("--url", default="http://127.0.0.1:8000")
     parser.add_argument("--n", type=int, default=10)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", type=Path, default=Path("data/eval_runs/e2e.json"))
-    asyncio.run(run(parser.parse_args()))
+    args = parser.parse_args()
+    if args.compare:
+        args.natural = True
+    asyncio.run(run(args))

@@ -10,7 +10,9 @@ from typing import Annotated, Any, TypedDict
 from langgraph.runtime import Runtime
 
 from app.agent.evidence import assess, complex_question
-from app.agent.policy import contextual_query, policy_for, search_text
+from app.services.scope import constraints, ambiguous_scope
+from app.core.context import fit, ContextFull
+from app.agent.policy import TaskPolicy, contextual_query, policy_for, search_text
 from app.agent.prompts import build_system_messages
 from app.agent.state import AgentState
 from app.agent.tools import get_tools
@@ -29,6 +31,8 @@ class Services:
 
 
 class Turn(TypedDict, total=False):
+    scope: dict
+    baseline: bool
     force_verify: bool
     strict: bool
     probe: bool
@@ -69,9 +73,27 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     forced = s["force_verify"] or settings.answer_mode == "strict"
     history = bool(memory and (memory.messages or memory.running_summary))
     rule = policy_for(
-        instruction, s["web"], images, screenshot=bool(s["scene"]),
+        instruction,
+        s["web"],
+        images,
+        screenshot=bool(s["scene"]),
         protect_probe=forced or history or images,
+        explicit_only=bool(s.get("baseline") or s.get("scope")),
     )
+    baseline = s.get("baseline", False)
+    query = question if baseline else contextual_query(question, memory)
+    try:
+        scope = constraints(instruction if s["scene"] else query, s.get("scope"))
+    except ValueError as exc:
+        scope = {}
+        rule = TaskPolicy(False, (), str(exc), False)
+    if (baseline or scope) and not rule.blocked:
+        if scope and settings.retrieval_mode == "bm25":
+            rule = TaskPolicy(False, (), "当前仅启用了 FAQ 检索，无法筛选文档。", False)
+        elif not rule.kb or set(rule.required) - {"kb_search"}:
+            rule = TaskPolicy(False, (), "单次检索或指定筛选条件无法满足来源要求。", False)
+        else:
+            rule = TaskPolicy(False, ("kb_search",), reason="scoped" if scope else "baseline")
     required = list(rule.required)
     probe = rule.reason == "probe"
     # Auto mode only enforces citation checks on knowledge tasks. Pure visual
@@ -84,14 +106,17 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     if forced and not required and rule.kb and not rule.blocked:
         required = ["kb_search"]
         probe = False
+    if baseline and not forced:
+        strict = False
     planned = ["kb_search"] if probe else required
     schemas = get_tools(rule.web, include_vision_lookup=images)
     if rule.reason == "direct":
         schemas = []
     if not rule.kb:
         schemas = [t for t in schemas if t["function"]["name"] != "kb_search"]
-    query = contextual_query(question, memory)
     messages = build_system_messages(question, memory, has_session_images=images)
+    if scope:
+        messages[0]["content"] += f"仅参考以下条件适用的文档：{scope}。"
     if query != question:
         messages[-1] = dict(
             role="user",
@@ -115,6 +140,8 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     runtime.stream_writer(
         dict(
             type="policy",
+            scope=scope,
+            strategy="single" if baseline else "agent",
             required=required,
             strict=strict,
             reason="blocked" if rule.blocked else rule.reason,
@@ -153,6 +180,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         agent=agent.snapshot(),
         messages=messages,
         query=query,
+        scope=scope,
         schemas=schemas,
         required=required,
         probe=probe,
@@ -207,6 +235,17 @@ async def model(s: Turn, runtime: Runtime[Services]):
         messages = draft_messages(
             s["query"], s["agent"]["documents"], s["draft"], s["verification"]
         )
+    if s.get("baseline"):
+        tools = None
+    try:
+        context = fit(messages, tools)
+    except ContextFull as exc:
+        return dict(agent={**s["agent"], "stop": "context_full"}, fallback=str(exc), plan=[])
+    if messages is not context:
+        runtime.stream_writer(
+            dict(type="guard", tool="context", message="已按预算裁剪历史或工具资料")
+        )
+    messages = context
     calls = s["calls"] + 1
     emit = runtime.stream_writer
     emit(dict(type="llm_start", call=calls, round=s["round_no"] + 1))
@@ -259,7 +298,20 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
             or s["confidence"] in {"medium", "uncalibrated_probe"}
         )
     )
-    if needs_check and added and agent.documents:
+    if (
+        not fallback
+        and ambiguous_scope(agent.documents.values())
+        and not complex_question(s["question"])
+    ):
+        status = agent.stop = "clarify"
+        fallback = "同一组件存在多套适用条件，请指定平台和版本。"
+    if (
+        needs_check
+        and added
+        and agent.documents
+        and not fallback
+        and (not s.get("baseline") or s["strict"])
+    ):
         calls += 1
         try:
             decision = await asyncio.wait_for(
@@ -278,6 +330,8 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
             agent.stop, fallback = "check_failed", "未能核实所需证据，请稍后重试或缩小问题范围。"
         elif status == "sufficient":
             agent.stop = status
+        elif status == "conflicting":
+            agent.stop, fallback = status, "检索资料存在冲突，请确认平台、版本或权威规范。" + gap
         elif status == "clarify":
             fallback, agent.stop = (
                 "请补充必要信息：" + (gap or "使用环境、版本和具体表现"),
@@ -287,6 +341,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
             status in ("partial", "insufficient")
             and follow
             and settings.query_rewrite
+            and not s.get("baseline")
             and "kb_search" in agent.successful
         ):
             pending = [["kb_search", follow]]

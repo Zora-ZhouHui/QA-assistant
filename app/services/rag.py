@@ -28,8 +28,7 @@ class RAGService:
     def ingest_file(self, file_path: Path, source: str, doc_id: str) -> Dict[str, Any]:
         """解析 + 切片 + 向量化 + 写库。
 
-        doc_id 由调用方给定（同一文件路径对应稳定 id），
-        同一编号的切片写入成功后，再移除多余旧切片。
+        每个版本分配独立 doc_id，发布清单后再清理旧版。
         返回 doc_id 和切片数。
         """
         text = load_text(file_path)
@@ -43,15 +42,17 @@ class RAGService:
         return {"doc_id": doc_id, "chunk_count": len(chunks)}
 
     # ---------- 检索 ----------
-    async def search(self, question: str, top_k: int) -> List[Dict[str, Any]]:
+    async def search(self, question: str, top_k: int, scope=None) -> List[Dict[str, Any]]:
         # 检索管线（稠密 + 稀疏融合 + 重排）是 CPU 密集的同步操作，
         # 放到线程池避免阻塞事件循环。内部细节收口在 services/retrieval，
         # 本服务只负责"调用 + 线程池"这一层。
         if settings.retrieval_mode == "bm25":
+            if scope:
+                return []
             from app.services.retrieval.faq_bm25 import faq_index
 
             return await retrieve_cpu(lambda: faq_index().search(question, top_k))
-        return await retrieve_cpu(lambda: get_retriever().retrieve(question, top_k))
+        return await retrieve_cpu(lambda: get_retriever().retrieve(question, top_k, scope=scope))
 
 
 @lru_cache

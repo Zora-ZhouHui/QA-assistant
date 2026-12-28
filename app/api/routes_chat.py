@@ -35,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from app.agent import get_agent_service
 from app.agent.visual import VisionError
 from app.config import settings
+from app.services.scope import Scope
 from app.core.llm import MissingAPIKey
 from app.core.usage import compute_cost
 from app.services.memory import get_memory_service
@@ -48,6 +49,8 @@ class ChatRequest(BaseModel):
     request_id: str | None = Field(None, pattern=r"^[A-Za-z0-9_-]{8,128}$")
     # 文字入口必填；截图入口可只带图片（scene 指定场景），question 为可选的补充说明
     question: str = Field(default="", max_length=32768)
+    baseline: bool = False
+    scope: Scope | None = None
     top_k: int = Field(default=settings.top_k, ge=1, le=10)
     session_id: str = Field(..., min_length=8, max_length=128)
     # 只可升级到严格核验，客户端不能关闭服务端要求的检查。
@@ -157,6 +160,7 @@ async def generate(req, run):
             req.web_search_enabled,
             session_id=req.session_id,
             top_k=req.top_k,
+            baseline=req.baseline, scope=req.scope.tags() if req.scope else {},
             force_verify=req.force_verify,
             run=run,
             images=images,

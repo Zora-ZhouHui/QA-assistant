@@ -46,7 +46,15 @@ async def admit(s: Turn, runtime: Runtime[Services]):
         else:
             reserved.add(key)
             agent.calls.append(name)
-            jobs.append(dict(slot=len(messages) - 1, name=name, arguments=arguments, query=q))
+            jobs.append(
+                dict(
+                    slot=len(messages) - 1,
+                    name=name,
+                    arguments=arguments,
+                    query=q,
+                    scope=s.get("scope"),
+                )
+            )
             runtime.stream_writer(dict(type=START_EVENTS[name], query=q, round=round_no))
             continue
         reply["content"] = error
@@ -67,7 +75,14 @@ async def read_tool(job: dict, runtime: Runtime[Services]):
     start = time.monotonic()
     try:
         result = await asyncio.wait_for(
-            runtime.context.executors[job["name"]](job["arguments"]),
+            runtime.context.executors[job["name"]](
+                job["arguments"],
+                **(
+                    {"scope": job["scope"]}
+                    if job.get("scope") and job["name"] == "kb_search"
+                    else {}
+                ),
+            ),
             settings.tool_timeout_seconds,
         )
     except asyncio.TimeoutError:
@@ -107,6 +122,13 @@ async def merge(s: Turn, runtime: Runtime[Services]):
         vision = (result.get("vision_text") or "").strip()
         rows = result.get("kb_results") or result.get("web_results") or []
         if name == "kb_search":
+            if rows and rows[0].get("unavailable_collections"):
+                warning = "部分知识源不可用：" + ",".join(rows[0]["unavailable_collections"])
+                messages[0] = {
+                    **messages[0],
+                    "content": messages[0]["content"] + warning + "。回答中说明限制。",
+                }
+                runtime.stream_writer(dict(type="guard", message=warning, tool=name))
             decision = classify(rows)
             band = decision["band"]
             if s["probe"] and band == "uncalibrated":

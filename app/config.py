@@ -82,6 +82,11 @@ class Settings(BaseSettings):
     retrieval_mode: Literal["dense", "hybrid", "bm25", "rrf"] = (
         "dense"  # dense | hybrid | bm25 (仅 FAQ)
     )
+    min_cosine: float = Field(0.45, ge=-1, le=1)
+    min_term_coverage: float = Field(0.5, ge=0, le=1)
+    min_bm25: float = Field(2.0, ge=0)
+    context_tokens: int = Field(16384, ge=1024)
+    output_tokens: int = Field(2048, ge=1)
     agent_policy: bool = True
     semantic_routing: bool = True
     route_min_overlap: float = Field(0.35, ge=0, le=1)
@@ -92,6 +97,8 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def ordered_thresholds(self):
+        if self.context_tokens <= self.output_tokens:
+            raise ValueError("CONTEXT_TOKENS must exceed OUTPUT_TOKENS")
         if self.route_high_score <= self.route_min_score:
             raise ValueError("ROUTE_HIGH_SCORE must exceed ROUTE_MIN_SCORE")
         return self

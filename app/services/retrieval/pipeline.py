@@ -88,20 +88,45 @@ class HybridRetriever:
         mode: Optional[str] = None,
         use_rerank: Optional[bool] = None,
         strict: bool = False,
+        scope=None,
     ) -> List[Candidate]:
         collections = collections or ("docs", "faq")
         mode = (mode or settings.retrieval_mode or "dense").strip().lower()
         experiment = use_rerank is not None
         use_rerank = settings.rerank_enabled if use_rerank is None else use_rerank
 
+        doc_ids = None
+        if scope:
+            from app.services.indexer import load_manifest
+
+            collections = ("docs",)
+            doc_ids = {
+                e["doc_id"]
+                for e in load_manifest().list_all()
+                if scope.items() <= e.get("tags", {}).items()
+            }
+            if not doc_ids:
+                return []
         # 查询向量只算一次，稠密侧与"补分"复用
         start = time.perf_counter()
         query_vec = self._embedder.embed_query(query)
 
         embedded = time.perf_counter()
         # Dense top-k needs at most k hits per collection. Only expand for fusion/reranking.
-        k = top_k if mode == "dense" and not use_rerank else max(top_k, settings.retrieval_candidate_k)
-        pool: List[Candidate] = self._store.query_all(query_vec, k, collections)
+        k = (
+            top_k
+            if mode == "dense" and not use_rerank
+            else max(top_k, settings.retrieval_candidate_k)
+        )
+        if doc_ids is not None:
+            pool = self._store.query(query_vec, k, doc_ids)
+        else:
+            pool = self._store.query_all(query_vec, k, collections)
+        failed = pool[0].get("unavailable_collections", []) if pool else []
+        if failed:
+            if strict or experiment:
+                raise RuntimeError("检索实验中集合不可用")
+            collections = tuple(c for c in collections if c not in failed)
 
         dense_done = time.perf_counter()
         # 稀疏只扩池：把稠密没召回、但词面精确命中的候选补进池子，
@@ -109,11 +134,15 @@ class HybridRetriever:
         if mode == "rrf":
             if not self.ensure_sparse():
                 raise RuntimeError("RRF 需要可用的 BM25 索引")
-            sparse = self._sparse.search(query, settings.retrieval_candidate_k, collections)
+            sparse = self._sparse.search(
+                query, settings.retrieval_candidate_k, collections, doc_ids
+            )
             pool = reciprocal_rank_fusion(pool, sparse)
         if mode == "hybrid" and self.ensure_sparse():
             seen = {candidate_id(it) for it in pool}
-            for item in self._sparse.search(query, settings.retrieval_candidate_k, collections):
+            for item in self._sparse.search(
+                query, settings.retrieval_candidate_k, collections, doc_ids
+            ):
                 if candidate_id(item) not in seen:
                     seen.add(candidate_id(item))
                     pool.append(item)
@@ -133,6 +162,10 @@ class HybridRetriever:
 
         if mode == "hybrid":
             pool.sort(key=lambda item: item["score"], reverse=True)
+        for row in pool:
+            row["cosine"] = row.get("score", -1)
+            if failed:
+                row["unavailable_collections"] = failed
         if use_rerank and pool:
             # Explicit offline experiments always rank the full pool.
             if not experiment and settings.rerank_conditional and confident(pool):

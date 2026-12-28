@@ -58,7 +58,7 @@ class BM25Index:
         return self._built
 
     def search(
-        self, query: str, k: int, collections: Optional[tuple] = None
+        self, query: str, k: int, collections: Optional[tuple] = None, doc_ids=None
     ) -> List[Candidate]:
         """按 BM25 降序返回 top_k 条候选；collections 限定可缩小到单表。"""
         if not self._bm25 or not self._items:
@@ -71,6 +71,8 @@ class BM25Index:
                 break
             item = self._items[i]
             if collections and item.get("collection") not in collections:
+                continue
+            if doc_ids is not None and item.get("doc_id") not in doc_ids:
                 continue
             cand = dict(item)
             cand["bm25_score"] = float(scores[i])

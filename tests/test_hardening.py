@@ -129,7 +129,8 @@ class StorageSafety(unittest.TestCase):
         self.assertTrue(all(isinstance(x, CrawlFailure) for x in load_faqs_by_source().values()))
 
     def test_runtime_files_excluded(self):
-        doc = self.tmp / "public.md"
+        doc = self.tmp / "knowledge/public.md"
+        doc.parent.mkdir()
         doc.write_text("doc")
         for d in (settings.sessions_dir, settings.vision_cache_dir, self.tmp / "eval_runs"):
             d.mkdir()
