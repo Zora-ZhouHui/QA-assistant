@@ -30,24 +30,116 @@ def tags_for(source):
     return Scope(**values).tags()
 
 
-def constraints(text, explicit=None):
-    # 自然语言仅识别明确标签，避免把普通 Web 技术问答误限定为内部文档。
-    tags = {}
-    for key, pattern in (
-        ("platform", r"(?:平台|终端|platform)\s*[:：=]\s*([a-z0-9_-]+)"),
-        ("version", r"(?:版本|version)\s*[:：=]\s*v?(\d+(?:\.\d+){0,3})"),
-        ("component", r"(?:组件|component)\s*[:：=]\s*([\w.-]+)"),
-    ):
-        values = set(re.findall(pattern, text.casefold()))
-        if len(values) > 1:
-            raise ValueError("请分开查询多个平台、版本或组件。")
-        if values:
-            tags[key] = values.pop()
-    for key, value in (explicit or {}).items():
+_LABELS = {
+    "platform": "平台|终端|platform",
+    "version": "版本|version",
+    "component": "组件|component",
+}
+_VALUES = {
+    "platform": r"[a-z0-9_-]{1,40}",
+    "version": r"v?\d+(?:\.\d+){0,3}",
+    "component": r"[a-z_][a-z0-9_.-]{0,63}|[一-龥]{1,32}?(?=的|[，。？！\s]|$)",
+}
+_PLATFORM = re.compile(r"(?<![a-z0-9_])(?:android|ios|web|harmonyos)(?![a-z0-9_])", re.I)
+_VERSION = re.compile(
+    r"(?:版本\s*[:：=]?\s*|换成\s*|(?<![a-z0-9])v)(\d+(?:\.\d+){0,3})|(?<![\w.])(\d+\.\d+(?:\.\d+)*)",
+    re.I,
+)
+_COMPONENT = re.compile(r"([a-zA-Z_][a-zA-Z0-9_-]*)\s*组件")
+_COMPARE = re.compile(r"对比|比较|区别|差异|异同|分别")
+_CLEAR = re.compile(
+    r"(?:不考虑|清除|取消|不限|忽略|去掉)(?:所有)?(版本|平台|终端|组件)|(版本|平台|终端|组件)不限"
+)
+
+
+_FIELDS = {
+    key: re.compile(rf"(?:{label})\s*[:：=]\s*({_VALUES[key]})", re.I)
+    for key, label in _LABELS.items()
+}
+_FOLLOW = re.compile(
+    r"^(?:那|它|这个|这种|该|上述|他|还有呢|继续|为什么呢|具体呢|前者|后者|换成|如果换|再说|第二个|分别呢)"
+)
+
+
+def constraints(text, explicit=None, *, scoped=False):
+    """合并标签、自然语言条件与 API 筛选，拒绝有歧义或互相冲突的条件。"""
+    text = text.casefold()
+    tags = dict(explicit or {})
+    found = {key: pattern.findall(text) for key, pattern in _FIELDS.items()}
+    platforms = _PLATFORM.findall(text)
+    versions = [a or b for a, b in _VERSION.findall(text)]
+    components = [c for c in _COMPONENT.findall(text) if not _PLATFORM.fullmatch(c)]
+    compare = bool(_COMPARE.search(text))
+    if scoped or tags or any(found.values()) or components or (platforms and (versions or compare)):
+        found["platform"].extend(platforms)
+        found["version"].extend(versions)
+        found["component"].extend(components)
+    for key, values in found.items():
+        if not values:
+            continue
+        if key == "version":
+            values = [v.removeprefix("v") for v in values]
+        values = list(dict.fromkeys(values))
+        if len(values) > 1 and not compare:
+            raise ValueError("请分开查询多个平台、版本或组件，或明确要求比较。")
+        value = values if len(values) > 1 else values[0]
         if key in tags and tags[key] != value:
             raise ValueError("问题与筛选条件冲突，请确认平台、版本和组件。")
         tags[key] = value
     return tags
+
+
+def update_business(text, previous, explicit=None):
+    """本轮用户条件覆盖旧状态，独立问题重置上下文。"""
+    old = {} if re.search(r"换个话题|新问题|重新开始|清空上下文", text) else previous
+    scoped = bool(old.get("scope"))
+    changes = constraints(text, explicit, scoped=scoped)
+    compare = bool(_COMPARE.search(text))
+    follow = bool(_FOLLOW.match(text))
+    clear = _CLEAR.findall(text)
+    inherit = (
+        follow or bool(changes or clear) or (scoped and (compare or text.endswith(("呢", "呢？"))))
+    )
+    scope = dict(old.get("scope", {})) if inherit else {}
+    recent = list(old.get("platforms", [])) if inherit else []
+    for before, after in clear:
+        name = before or after
+        key = next(k for k, v in _LABELS.items() if name in v.split("|"))
+        scope.pop(key, None)
+        if key == "platform":
+            recent = []
+    platforms = changes.get("platform", [])
+    if isinstance(platforms, str):
+        platforms = [platforms]
+    for platform in platforms:
+        recent = [p for p in recent if p != platform] + [platform]
+    if compare and "平台" in text and not platforms and len(recent) >= 2:
+        changes.setdefault("platform", recent[-2:])
+    scope.update(changes)
+    if sum(isinstance(v, list) for v in scope.values()) > 1:
+        raise ValueError("请一次只比较一个维度。")
+    topic = text
+    if scope or clear:
+        for pattern in _FIELDS.values():
+            topic = pattern.sub(" ", topic)
+        topic = _PLATFORM.sub(" ", _COMPONENT.sub(" ", topic))
+        topic = _VERSION.sub(" ", topic)
+        topic = " ".join(topic.split()).strip(" 的，。？")
+    if (
+        inherit
+        and old.get("topic")
+        and (follow or compare or clear or topic in ("", "呢", "怎么样"))
+    ):
+        topic = old["topic"]
+    return dict(scope=scope, topic=topic[:240], platforms=recent[-2:])
+
+
+def expand_scope(scope):
+    """比较场景按条件分别召回，避免一端独占 Top-K。"""
+    for key, value in scope.items():
+        if isinstance(value, list):
+            return [{**scope, key: item} for item in value]
+    return [scope]
 
 
 def ambiguous_scope(rows):

@@ -70,6 +70,15 @@ events = table(
     Column("stamp", BigInteger),
     Column("kind", String(48)),
 )
+cases = table(
+    "confirmed_cases",
+    pk("rid"),
+    Column("sid", key, index=True),
+    Column("problem", body, nullable=False),
+    Column("solution", body, nullable=False),
+    Column("scope", body, nullable=False),
+    Column("updated", BigInteger, index=True),
+)
 imports = table("legacy_imports", pk("sid"))
 
 

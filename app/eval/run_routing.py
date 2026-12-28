@@ -7,7 +7,8 @@ from pathlib import Path
 from time import perf_counter
 
 from app.agent.policy import policy_for, search_text
-from app.agent.routing import calibrated_backend, classify, question_index
+from app.services.retrieval.admission import calibrated_backend, classify
+from app.agent.routing import question_index
 from app.config import settings
 from app.services.faq_loader import load_all_faqs
 

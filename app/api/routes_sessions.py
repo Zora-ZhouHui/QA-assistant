@@ -9,6 +9,7 @@ import uuid
 
 from fastapi import APIRouter, HTTPException
 
+from app.services.cases import Case, confirm, confirmed_ids, forget
 from app.services.memory import get_memory_service
 
 router = APIRouter(prefix="/api/sessions", tags=["sessions"])
@@ -54,7 +55,7 @@ async def get_session_messages(session_id: str) -> dict:
         messages = await get_memory_service().load_archive(session_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"messages": messages}
+    return {"messages": messages, "confirmed": await confirmed_ids(session_id)}
 
 
 @router.get("/{session_id}/trace")
@@ -69,3 +70,17 @@ async def get_session_trace(session_id: str) -> dict:
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return {"events": events}
+
+
+@router.put("/{session_id}/cases/{run_id}")
+async def confirm_case(session_id: str, run_id: str, case: Case):
+    """手动确认或修改此轮的处理方案，可在本工作区跨会话召回。"""
+    if not await confirm(session_id, run_id, case):
+        raise HTTPException(404, "未找到已完成的会话任务")
+    return {"ok": True}
+
+
+@router.delete("/{session_id}/cases/{run_id}")
+async def withdraw_case(session_id: str, run_id: str):
+    await forget(session_id, run_id)
+    return {"ok": True}

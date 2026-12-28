@@ -57,6 +57,95 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         await self.mem.delete_session(self.sid)
         await self.mem.engine.dispose()
 
+    async def test_explicit_recall(self):
+        other = uuid.uuid4().hex
+        self.addAsyncCleanup(self.mem.delete_session, other)
+        self.enterContext(patch.multiple(settings, answer_mode="fast", semantic_routing=False))
+        self.enterContext(patch("app.agent.loop.get_llm_client", return_value=Script(*["ok"] * 6)))
+
+        async def chat(sid, question):
+            response = await self.client.post(
+                "/api/chat", json=dict(session_id=sid, question=question)
+            )
+            events = parse(response)
+            self.assertEqual(events[-1]["type"], "done", events)
+            return response.headers["X-Run-ID"], [
+                d for e in events if e["type"] == "sources" for d in e["documents"]
+            ]
+
+        rid, _ = await chat(self.sid, "请翻译 XR8991")
+        url = f"/api/sessions/{self.sid}/cases/{rid}"
+        case = dict(problem="XR8991 点击失效", solution="检查绑定")
+        self.assertEqual(
+            (await self.client.put(url.replace(self.sid, other), json=case)).status_code, 404
+        )
+        self.assertTrue((await self.client.put(url, json=case)).is_success)
+        restored = (await self.client.get(f"/api/sessions/{self.sid}/messages")).json()
+        self.assertEqual(restored["confirmed"], [rid])
+        self.assertEqual(restored["messages"][-1]["run_id"], rid)
+        _, hits = await chat(other, "查历史案例：XR8992 点击失效")
+        self.assertFalse(hits)
+        _, hits = await chat(other, "查会话历史：XR8991")
+        self.assertFalse(hits)
+        _, hits = await chat(self.sid, "查会话历史：XR8991")
+        self.assertIn("请翻译", hits[0]["text"])
+        _, hits = await chat(other, "查历史案例：XR8991 点击失效")
+        self.assertIn("检查绑定", hits[0]["text"])
+        self.assertTrue((await self.client.delete(url)).is_success)
+        _, hits = await chat(other, "查历史案例：XR8991 点击失效")
+        self.assertFalse(hits)
+        await self.client.put(url, json=case)
+        await self.mem.delete_session(self.sid)
+        _, hits = await chat(other, "查历史案例：XR8991 点击失效")
+        self.assertFalse(hits)
+
+    async def test_business_survives_graph_cleanup(self):
+        kb = AsyncMock(return_value={})
+        with (
+            patch.dict(TOOL_EXECUTORS, kb_search=kb),
+            patch.multiple(settings, retrieval_mode="dense", semantic_routing=False),
+            patch("app.agent.loop.get_llm_client", return_value=Script()),
+        ):
+            for question in (
+                "Android 2.0 的 Button 组件怎么绑定点击事件？",
+                "那 iOS 呢？",
+                "两个平台有什么区别？",
+            ):
+                response = await self.client.post(
+                    "/api/chat", json=dict(session_id=self.sid, question=question)
+                )
+                self.assertEqual(parse(response)[-1]["type"], "done")
+        first, second, third = kb.await_args_list
+        self.assertEqual(first.kwargs["scope"]["platform"], "android")
+        self.assertEqual(
+            second.kwargs["scope"], dict(platform="ios", component="button", version="2.0")
+        )
+        self.assertNotIn("android", second.args[0].lower())
+        self.assertEqual(third.kwargs["scope"]["platform"], ["android", "ios"])
+        self.assertFalse(any("business" in msg for msg in (await self.mem.load(self.sid)).messages))
+
+    async def test_window_and_summary_retry(self):
+        self.enterContext(patch.object(settings, "memory_turns", 1))
+        async with self.mem.engine.begin() as c:
+            for question in ("first", "second", "third"):
+                rows = [dict(role="user", content=question), dict(role="assistant", content="ok")]
+                await self.mem.append_rows(c, self.sid, rows, rows)
+        self.assertEqual((await self.mem.load(self.sid)).messages[0]["content"], "third")
+        summary = dict(facts=["first"], excluded=[], hypotheses=[], unresolved=[])
+        answers = iter(["invalid", json.dumps(summary)])
+
+        async def stream(prompt):
+            yield next(answers)
+
+        with patch("app.services.memory.get_llm_client") as client:
+            client.return_value.stream_chat = stream
+            await self.mem.maybe_compress(self.sid)
+            self.assertEqual((await self.mem.snapshot(self.sid))[1].cursor_id, 0)
+            await self.mem.maybe_compress(self.sid)
+        self.assertEqual(json.loads((await self.mem.load(self.sid)).running_summary), summary)
+        self.assertEqual(len(await self.mem.load_archive(self.sid)), 7)
+        self.assertEqual((await self.mem.history(self.sid, "first", 1))[0]["collection"], "history")
+
     async def test_migration_and_delete(self):
         self.assertEqual((await self.mem.load(self.sid)).messages[0]["content"], "legacy")
         await self.mem.delete_session(self.sid)

@@ -8,7 +8,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Overwrite, Send
 
 from app.agent.flow import Services, Turn
-from app.agent.routing import classify
+from app.services.retrieval.admission import classify, codes, eligible
 from app.agent.state import AgentState, tool_query
 from app.config import settings
 
@@ -53,6 +53,8 @@ async def admit(s: Turn, runtime: Runtime[Services]):
                     arguments=arguments,
                     query=q,
                     scope=s.get("scope"),
+                    recall=s.get("recall"),
+                    required_codes=sorted(codes(s["query"])),
                 )
             )
             runtime.stream_writer(dict(type=START_EVENTS[name], query=q, round=round_no))
@@ -73,16 +75,17 @@ def dispatch(s: Turn):
 
 async def read_tool(job: dict, runtime: Runtime[Services]):
     start = time.monotonic()
+    kwargs = {}
+    if job["name"] == "kb_search":
+        if job.get("required_codes") and not job.get("recall"):
+            kwargs["required_codes"] = job["required_codes"]
+        if job.get("scope"):
+            kwargs["scope"] = job["scope"]
+        if job.get("recall"):
+            kwargs.update(recall=job["recall"], session_id=runtime.context.session_id)
     try:
         result = await asyncio.wait_for(
-            runtime.context.executors[job["name"]](
-                job["arguments"],
-                **(
-                    {"scope": job["scope"]}
-                    if job.get("scope") and job["name"] == "kb_search"
-                    else {}
-                ),
-            ),
+            runtime.context.executors[job["name"]](job["arguments"], **kwargs),
             settings.tool_timeout_seconds,
         )
     except asyncio.TimeoutError:
@@ -129,6 +132,9 @@ async def merge(s: Turn, runtime: Runtime[Services]):
                     "content": messages[0]["content"] + warning + "。回答中说明限制。",
                 }
                 runtime.stream_writer(dict(type="guard", message=warning, tool=name))
+            rows = eligible(
+                rows, can_assess=s["strict"] or (settings.evidence_check and not s.get("baseline"))
+            )
             decision = classify(rows)
             band = decision["band"]
             if s["probe"] and band == "uncalibrated":

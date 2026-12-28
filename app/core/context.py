@@ -1,6 +1,7 @@
 """文本预算以 UTF-8 字节保守估计，预留消息包装和输出。"""
 
 import json
+import re
 
 from app.config import settings
 
@@ -15,8 +16,38 @@ def estimate(messages, tools=None):
     )
 
 
+def input_limit():
+    return settings.context_tokens - settings.output_tokens
+
+
+def fit_evidence(sources, render, tools=None):
+    """按实际封装后的请求估算预算，保留每个来源的编号。返回消息和实际入模的片段。"""
+    limit = input_limit()
+    full = render(sources)
+    if estimate(full, tools) <= limit:
+        return full, sources
+    # 共享长度上限。短资料用不完的空间留给长资料，计入转义和片段编号开销。
+    lo, hi = 32, max(map(len, sources.values()), default=0)
+    best = None
+    while lo <= hi:
+        width = (lo + hi) // 2
+        clipped = {
+            key: text[:width] if len(text) <= width else text[:width] + "…[截断]"
+            for key, text in sources.items()
+        }
+        messages = render(clipped)
+        if estimate(messages, tools) <= limit:
+            best = messages, clipped
+            lo = width + 1
+        else:
+            hi = width - 1
+    if best is None:
+        raise ContextFull("问题和必要证据超过上下文预算，请缩短问题或分步提问。")
+    return best
+
+
 def fit(messages, tools=None):
-    limit = settings.context_tokens - settings.output_tokens
+    limit = input_limit()
     if estimate(messages, tools) <= limit:
         return messages
     current = max(i for i, m in enumerate(messages) if m["role"] == "user")
@@ -31,22 +62,19 @@ def fit(messages, tools=None):
                 break
             result = attempt
         return result
-    replies = [m for m in result if m["role"] == "tool"]
-    if replies:
-        originals = [m["content"] for m in replies]
-        for m in replies:
-            m["content"] = ""
-        share = (limit - estimate(result, tools)) // len(replies)
-        if share >= 256:
-            for m, text in zip(replies, originals):
-                lo, hi = 0, len(text)
-                while lo < hi:
-                    mid = (lo + hi + 1) // 2
-                    if len(json.dumps(text[:mid], ensure_ascii=False).encode()) <= share - 24:
-                        lo = mid
-                    else:
-                        hi = mid - 1
-                m["content"] = text[:lo] + ("…[截断]" if lo < len(text) else "")
-            if estimate(result, tools) <= limit:
-                return result
-    raise ContextFull("当前问题或工具调用超过上下文预算，请缩短问题或分步提问。")
+    # 一个工具回复可以携带多份资料，按资料裁剪，避免第一份长文吃掉后续来源。
+    blocks = {}
+    for i, message in enumerate(result):
+        if message["role"] == "tool":
+            blocks[i] = re.split(r"\n\n(?=【资料\d+】|\[资料\d+\])", message["content"])
+    if not blocks:
+        raise ContextFull("当前问题或工具调用超过上下文预算，请缩短问题或分步提问。")
+
+    def render(parts):
+        packed = list(result)
+        for i, items in blocks.items():
+            packed[i] = dict(result[i], content="\n\n".join(parts[i, j] for j in range(len(items))))
+        return packed
+
+    sources = {(i, j): text for i, items in blocks.items() for j, text in enumerate(items)}
+    return fit_evidence(sources, render, tools)[0]

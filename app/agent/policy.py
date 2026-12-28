@@ -3,13 +3,14 @@
 import re
 from dataclasses import dataclass
 
+from app.services.retrieval.admission import calibrated_backend
 from app.agent.routing import (
-    calibrated_backend,
     intent,
     internal_question,
     question_index,
 )
 from app.config import settings
+from app.services.scope import update_business
 
 
 @dataclass(frozen=True)
@@ -98,26 +99,29 @@ def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False, e
     return TaskPolicy(web, (), kb=kb)
 
 
-_FOLLOW = re.compile(
-    r"^(?:那|它|这个|这种|该|上述|他|还有呢|继续|为什么呢|具体呢|前者|后者|换成|如果换|再说|第二个|分别呢)|^(?:iOS|Android|Web|v[\d.]+)呢",
-    re.I,
-)
+def prior_business(memory):
+    if not memory or memory.business:
+        return memory.business if memory else {}
+    # 兼容升级前没有结构化状态的窗口，不能让旧轮次的冲突阻断新问题。
+    previous = {}
+    for msg in memory.messages:
+        if msg["role"] == "user":
+            try:
+                previous = update_business(search_text(msg["content"]), previous)
+            except ValueError:
+                previous = {}
+    return previous
 
 
-def contextual_query(query, memory):
+def contextual_query(query, memory, business=None):
+    if not settings.query_rewrite:
+        return query
     current = search_text(query)
-    if not settings.query_rewrite or not memory or not _FOLLOW.search(current):
-        return query
-    turns = []
-    for m in reversed(memory.messages):
-        if m["role"] != "user" or not isinstance(m["content"], str):
-            continue
-        text = search_text(m["content"])
-        if not text or text == current:
-            continue
-        turns.append(text[:240])
-        if not _FOLLOW.search(text) or len(turns) == 3:
-            break
-    if not turns:
-        return query
-    return " ".join([*reversed(turns), current])
+    if business is None:
+        business = update_business(current, prior_business(memory))
+    tags = " ".join(f"{key}={value}" for key, value in business.get("scope", {}).items())
+    topic = business.get("topic", "")
+    inherited = topic if topic and topic not in current else ""
+    if tags or inherited:
+        return " ".join(part for part in (tags, inherited, current) if part)
+    return query

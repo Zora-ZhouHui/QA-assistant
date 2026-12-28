@@ -128,9 +128,8 @@ class Settings(BaseSettings):
     web_search_allowed: bool = True  # 服务端总开关，客户端不能覆盖
     web_search_default: bool = False  # 前端联网开关的默认值
 
-    # 会话记忆压缩阈值（token 粗估，见 app/services/memory.py）
-    # 超过 window 触发压缩，压到 target 以下为止；target < window 保证每轮压缩确实减负
-    # 取值按 64K 级上下文留足安全余量；切换到更大上下文窗口的模型时可适当调大
+    # 按完整轮次限制窗口，压缩阈值同时受上下文可用空间约束。
+    memory_turns: PositiveInt = 6
     memory_window_tokens: int = 20000  # 近轮原文累计超过此值即触发滚动压缩
     memory_target_tokens: int = 10000  # 压缩后剩余原文回落到的目标值
 
@@ -161,7 +160,7 @@ class Settings(BaseSettings):
 
     @property
     def sessions_dir(self) -> Path:
-        # 会话记忆落盘目录：每个 session 一个子目录（messages.jsonl + summary.md）
+        # 旧版会话导入目录，现有会话写入 SQL
         return self.data_dir / "sessions"
 
     @property

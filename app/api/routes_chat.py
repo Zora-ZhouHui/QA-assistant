@@ -160,7 +160,8 @@ async def generate(req, run):
             req.web_search_enabled,
             session_id=req.session_id,
             top_k=req.top_k,
-            baseline=req.baseline, scope=req.scope.tags() if req.scope else {},
+            baseline=req.baseline,
+            scope=req.scope.tags() if req.scope else {},
             force_verify=req.force_verify,
             run=run,
             images=images,
@@ -198,12 +199,12 @@ async def generate(req, run):
         return
 
     user = dict(role="user", content=question)
-    context = dict(role="user", content=rag_question)
+    context = dict(role="user", content=rag_question, business=run.business)
     if images:
         user["images"] = images
         context["content"] += f"\n〔本轮附 {len(images)} 张截图〕"
     assistant = dict(role="assistant", content="".join(full_answer))
-    run.turn = ([user, assistant], [context, assistant])
+    run.turn = ([user, dict(assistant, run_id=run.id)], [context, assistant])
 
     # done 事件携带本轮 token 用量与成本：token 数取接口 usage（账单口径），
     # 成本按 config.model_prices 单价表换算；任一环节缺单价则 cost=None（不捏造）。

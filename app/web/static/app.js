@@ -310,7 +310,7 @@ function logAssessment(evt) {
   const labels = {sufficient:'充分', partial:'部分覆盖', insufficient:'不足', conflicting:'冲突',
     clarify:'需澄清', no_progress:'无新增资料', unverified:'未做语义判定', check_failed:'判定失败'};
   if (evt.type === 'policy') {
-    const reasons = {skip_probe:'跳过本地预检索', internal:'内部问题', diagnose:'故障排查', direct:'直接处理', explicit:'指定来源', faq_exact:'题面命中', faq_overlap:'题面相近', domain_question:'领域问题', blocked:'来源受限'};
+    const reasons = {cases:'已确认案例', history:'本会话原文', scoped:'限定文档范围', skip_probe:'跳过本地预检索', internal:'内部问题', diagnose:'故障排查', direct:'直接处理', explicit:'指定来源', faq_exact:'题面命中', faq_overlap:'题面相近', domain_question:'领域问题', blocked:'来源受限'};
     detail.textContent = `检索策略 · ${evt.reason === 'skip_probe' ? '题面相关度低' : evt.kb === false ? '禁止查库' : evt.mode} · ${evt.web ? '允许联网' : '禁止联网'} · ${evt.required.join('、') || (evt.reason === 'probe' ? '本地预查' : '自主决策')}`
       + (reasons[evt.reason] ? ' · ' + reasons[evt.reason] : '')
       + (evt.overlap != null ? ` · 题面字对覆盖率 ${(100 * evt.overlap).toFixed(1)}%（阈值 ${(100 * evt.overlap_min).toFixed(1)}%）` : '')
@@ -900,7 +900,13 @@ async function loadSessionMessages(id) {
     return;
   }
   // 后端返回正序（旧→新），直接逐条 append 即可；图片附件随消息一并回放
-  msgs.forEach(m => addMessage(m.role, m.content, m.images || null));
+  const confirmed = new Set(data.confirmed);
+  msgs.forEach((m, i) => {
+    const div = addMessage(m.role, m.content, m.images || null);
+    if (m.role === 'assistant' && m.run_id) {
+      caseButton(div.querySelector('.msg-body'), id, m.run_id, msgs[i - 1]?.content, confirmed.has(m.run_id));
+    }
+  });
   // 回放该会话的历史执行轨迹（有则渲染，替代空状态；面板仍保持收起，展开即可见）
   await loadTraceForSession(id);
 }
@@ -1070,9 +1076,41 @@ function renderChatWelcome() {
 }
 
 // ---------- 问答（SSE 流式） ----------
-// scene 为空 = 原有文字问答入口（行为不变）；scene 非空 = 截图问答（场景 key）
+function caseButton(body, sid, run, question, saved = false) {
+  const button = document.createElement('button');
+  button.className = 'case-action';
+  const label = () => saved ? '撤回已确认案例' : '记录已解决案例';
+  button.textContent = label();
+  button.onclick = async () => {
+    const options = { method: saved ? 'DELETE' : 'PUT' };
+    if (saved) {
+      if (!confirm('撤回后新查询将无法召回此案例。已生成的回答仍会保留。')) return;
+    } else {
+      const problem = prompt('案例可在工作区跨会话检索，请删除敏感信息。问题简述（2 至 300 字）', question || '')?.trim();
+      if (!problem) return;
+      const solution = prompt('请输入实际验证有效的解决方法（2 至 1500 字）')?.trim();
+      if (!solution) return;
+      options.headers = {'Content-Type': 'application/json'};
+      options.body = JSON.stringify({problem, solution});
+    }
+    button.disabled = true;
+    try {
+      const res = await fetch(`/api/sessions/${sid}/cases/${run}`, options);
+      if (!res.ok) throw new Error();
+      saved = !saved;
+      button.textContent = label();
+    } catch {
+      alert('案例更新失败，请检查字数或刷新会话后重试。');
+    } finally {
+      button.disabled = false;
+    }
+  };
+  body.appendChild(button);
+}
+
 async function sendQuestion(scene) {
   if (liveStreaming) return;
+  const sid = currentSessionId;
   let question = inputEl.value.trim();
   const images = pendingImages.slice();
   if (!images.length && !question) return;
@@ -1115,7 +1153,7 @@ async function sendQuestion(scene) {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         question,
-        session_id: currentSessionId,
+        session_id: sid,
         request_id: genId(),
         web_search_enabled: webSearchCheck.checked,
         force_verify: verifyCheck.checked,
@@ -1238,6 +1276,7 @@ async function sendQuestion(scene) {
                 logUsage(evt.usage, evt.cost, evt.budget);
                 // 最终完整渲染一次，保证闭合状态正确
                 if (fullText) answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
+                if (run && fullText) caseButton(body, sid, run, question);
                 // 回答结束，刷新会话列表（标题可能从"新会话"变为首条问题）
                 await loadSessions();
               }

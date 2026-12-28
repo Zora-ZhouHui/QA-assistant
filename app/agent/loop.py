@@ -105,12 +105,13 @@ class AgentService:
             executors["vision_lookup"] = make_executor(session_id)
         if top_k is not None:
             executors["kb_search"] = partial(executors["kb_search"], top_k=top_k)
-        services = Services(get_llm_client(), memory, executors, images or [])
+        services = Services(get_llm_client(), memory, executors, images or [], session_id)
         graph = build_graph(get_memory_service().engine if run else None)
         config = {"recursion_limit": max(25, 6 * settings.search_max_rounds + 8)}
         initial = dict(
             force_verify=force_verify,
-            baseline=baseline, scope=scope or {},
+            baseline=baseline,
+            scope=scope or {},
             scene=scene if images else "",
             question=question,
             web=web_search_enabled,
@@ -156,6 +157,8 @@ class AgentService:
                 raise RuntimeError("执行图未到达终态")
             if final.get("fallback") and not final.get("strict"):
                 yield dict(type="token", content=final["fallback"])
+        if run:
+            run.business = final.get("business", memory.business if memory else {})
         if final.get("direct_done"):
             yield dict(type="token", content=final["answer"])
             return

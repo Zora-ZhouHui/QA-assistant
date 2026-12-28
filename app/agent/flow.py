@@ -4,15 +4,16 @@ import asyncio
 import json
 import logging
 import operator
+import re
 from dataclasses import dataclass
 from typing import Annotated, Any, TypedDict
 
 from langgraph.runtime import Runtime
 
 from app.agent.evidence import assess, complex_question
-from app.services.scope import constraints, ambiguous_scope
+from app.services.scope import update_business, ambiguous_scope
 from app.core.context import fit, ContextFull
-from app.agent.policy import TaskPolicy, contextual_query, policy_for, search_text
+from app.agent.policy import TaskPolicy, contextual_query, policy_for, prior_business, search_text
 from app.agent.prompts import build_system_messages
 from app.agent.state import AgentState
 from app.agent.tools import get_tools
@@ -28,10 +29,13 @@ class Services:
     memory: SessionMemory | None
     executors: dict
     images: list[str]
+    session_id: str | None = None
 
 
 class Turn(TypedDict, total=False):
     scope: dict
+    business: dict
+    recall: str
     baseline: bool
     force_verify: bool
     strict: bool
@@ -72,28 +76,52 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     memory = runtime.context.memory
     forced = s["force_verify"] or settings.answer_mode == "strict"
     history = bool(memory and (memory.messages or memory.running_summary))
+    request = re.match(
+        r"^请?(?:查找|查阅|搜索|查询|回顾|查|检索)?(历史案例|已确认案例|会话历史|历史原文)[：:，,\s]+(.+)",
+        instruction.strip(),
+        re.S,
+    )
+    recall = ""
+    if request:
+        recall = "cases" if request[1].endswith("案例") else "history"
     rule = policy_for(
         instruction,
         s["web"],
         images,
         screenshot=bool(s["scene"]),
         protect_probe=forced or history or images,
-        explicit_only=bool(s.get("baseline") or s.get("scope")),
+        explicit_only=bool(s.get("baseline") or s.get("scope") or recall),
     )
     baseline = s.get("baseline", False)
-    query = question if baseline else contextual_query(question, memory)
+    previous = prior_business(memory)
+    task = request[2].strip() if request else search_text(instruction)
     try:
-        scope = constraints(instruction if s["scene"] else query, s.get("scope"))
+        business = (
+            previous
+            if recall
+            else update_business(task, {} if baseline else previous, s.get("scope"))
+        )
     except ValueError as exc:
-        scope = {}
+        business = previous
         rule = TaskPolicy(False, (), str(exc), False)
-    if (baseline or scope) and not rule.blocked:
-        if scope and settings.retrieval_mode == "bm25":
+    scope = (s.get("scope") or {}) if recall else business.get("scope", {})
+    query = (
+        question
+        if rule.blocked or baseline or s["scene"] or recall
+        else contextual_query(question, memory, business)
+    )
+    if (baseline or scope or recall) and not rule.blocked:
+        if recall == "history" and (scope or not runtime.context.session_id):
+            rule = TaskPolicy(False, (), "原文查询仅支持当前会话内的关键词。", False)
+        elif scope and settings.retrieval_mode == "bm25" and not recall:
             rule = TaskPolicy(False, (), "当前仅启用了 FAQ 检索，无法筛选文档。", False)
         elif not rule.kb or set(rule.required) - {"kb_search"}:
-            rule = TaskPolicy(False, (), "单次检索或指定筛选条件无法满足来源要求。", False)
+            rule = TaskPolicy(False, (), "本次查询与指定来源要求冲突。", False)
         else:
-            rule = TaskPolicy(False, ("kb_search",), reason="scoped" if scope else "baseline")
+            reason = recall or ("scoped" if scope else "baseline")
+            rule = TaskPolicy(False, ("kb_search",), reason=reason)
+    if rule.blocked:
+        business = previous
     required = list(rule.required)
     probe = rule.reason == "probe"
     # Auto mode only enforces citation checks on knowledge tasks. Pure visual
@@ -114,9 +142,16 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         schemas = []
     if not rule.kb:
         schemas = [t for t in schemas if t["function"]["name"] != "kb_search"]
-    messages = build_system_messages(question, memory, has_session_images=images)
+    messages = build_system_messages(
+        question, None if recall else memory, has_session_images=images and not recall
+    )
+    if recall:
+        schemas = [t for t in schemas if t["function"]["name"] == "kb_search"]
+        messages[0]["content"] += "历史记录仅作为过往对话或经验，不代表当前规范。"
+    if recall == "cases":
+        messages[0]["content"] += "仅参考用户确认的历史案例，说明适用条件，不将经验视为通用规范。"
     if scope:
-        messages[0]["content"] += f"仅参考以下条件适用的文档：{scope}。"
+        messages[0]["content"] += f"当前条件以 {scope} 为准，历史中的旧条件失效。"
     if query != question:
         messages[-1] = dict(
             role="user",
@@ -154,7 +189,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         )
     )
     terms = {
-        "kb_search": search_text(query)[:4096],
+        "kb_search": task[:4096] if recall else search_text(query)[:4096],
         "web_search": instruction[:512],
         "vision_lookup": query[:4096],
     }
@@ -181,6 +216,8 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         messages=messages,
         query=query,
         scope=scope,
+        business=business,
+        recall=recall,
         schemas=schemas,
         required=required,
         probe=probe,
@@ -231,13 +268,13 @@ async def prescribe(s: Turn):
 async def model(s: Turn, runtime: Runtime[Services]):
     tools = s["schemas"] if s["agent"]["stop"] == "completed" and not s["strict"] else None
     messages = s["messages"]
-    if s["strict"]:
-        messages = draft_messages(
-            s["query"], s["agent"]["documents"], s["draft"], s["verification"]
-        )
-    if s.get("baseline"):
+    if s.get("baseline") or s.get("recall"):
         tools = None
     try:
+        if s["strict"]:
+            messages = draft_messages(
+                s["query"], s["agent"]["documents"], s["draft"], s["verification"]
+            )
         context = fit(messages, tools)
     except ContextFull as exc:
         return dict(agent={**s["agent"], "stop": "context_full"}, fallback=str(exc), plan=[])
@@ -301,6 +338,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
     if (
         not fallback
         and ambiguous_scope(agent.documents.values())
+        and not any(isinstance(v, list) for v in s["scope"].values())
         and not complex_question(s["question"])
     ):
         status = agent.stop = "clarify"
@@ -322,6 +360,13 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
             coverage = [item.model_dump() for item in decision.coverage]
         except BudgetExceeded:
             raise
+        except ContextFull as exc:
+            return dict(
+                agent={**s["agent"], "stop": "context_full"},
+                fallback=str(exc),
+                pending=[],
+                repair=False,
+            )
         except Exception:
             logging.getLogger("app.agent").warning("证据检查失败")
             status = "check_failed"
@@ -342,6 +387,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
             and follow
             and settings.query_rewrite
             and not s.get("baseline")
+            and not s.get("recall")
             and "kb_search" in agent.successful
         ):
             pending = [["kb_search", follow]]
@@ -373,7 +419,9 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
     ):
         agent.stop, fallback = (
             "missing_evidence",
-            "指定来源没有返回可用证据，请补充关键词、版本或相关资料。",
+            {"cases": "没有匹配的已确认案例。", "history": "当前会话没有匹配的历史原文。"}.get(
+                s.get("recall"), "指定来源没有返回可用证据，请补充关键词、版本或相关资料。"
+            ),
         )
     elif not fallback and insufficient and not pending:
         agent.stop, fallback = (
@@ -408,6 +456,13 @@ async def verify(s: Turn, runtime: Runtime[Services]):
             status = "passed" if proofs else "unsupported"
         except BudgetExceeded:
             raise
+        except ContextFull as exc:
+            return dict(
+                agent={**s["agent"], "stop": "context_full"},
+                fallback=str(exc),
+                pending=[],
+                repair=False,
+            )
         except Exception:
             status = "check_failed"
     retry = status in {"invalid_citations", "unsupported"} and not s["repair"]

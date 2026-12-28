@@ -1458,3 +1458,8 @@ button.primary:disabled {
 [hidden] {
   display: none !important;
 }
+.case-action {
+  margin-top: 8px;
+  font-size: 12px;
+  padding: 4px 10px;
+}

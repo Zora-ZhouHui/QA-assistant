@@ -7,7 +7,8 @@ from test_reliability import Script
 
 from app.agent.loop import AgentService, replay
 from app.agent.policy import policy_for
-from app.agent.routing import QuestionIndex, classify
+from app.services.retrieval.admission import classify
+from app.agent.routing import QuestionIndex
 from app.agent.tools import TOOL_EXECUTORS
 from app.agent.verification import claims
 from app.config import settings
@@ -133,6 +134,20 @@ class Verification(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(tokens(events), CLAIM)
         self.assertEqual(events[-2]["verification"], "skipped")
+
+    async def test_sparse_candidates_need_assessment(self):
+        self.kb.return_value = dict(
+            kb_results=[dict(text="待验证", collection="faq", requires_assessment=True)]
+        )
+        with patch.object(settings, "retrieval_mode", "bm25"):
+            events = await self.run_case(
+                '{"status":"insufficient"}', q="请查知识库回答：队列限制", force=False
+            )
+            self.assertEqual(events[-2]["stop"], "insufficient")
+            with patch.object(settings, "evidence_check", False):
+                events = await self.run_case(q="请查知识库回答：队列限制", force=False)
+            self.assertFalse(any(e["type"] == "sources" for e in events))
+            self.assertEqual(events[-1]["stop"], "missing_evidence")
 
     async def test_medium_requires_assessment(self):
         self.kb.return_value = dict(kb_results=hits(0.61, 0.59))

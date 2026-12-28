@@ -18,7 +18,10 @@ from app.services.memory import MemoryService
 from app.services.retrieval.dense import DenseRetriever
 from app.services.retrieval.pipeline import HybridRetriever
 from app.services.retrieval.sparse import BM25Index
-from app.services.scope import constraints, Scope
+from app.services.scope import constraints, Scope, update_business
+from app.agent.verification import draft_messages, spans
+from app.agent.evidence import evidence_messages
+from app.services.retrieval.admission import admit, classify
 
 
 class Upgrade(unittest.IsolatedAsyncioTestCase):
@@ -141,6 +144,84 @@ class Upgrade(unittest.IsolatedAsyncioTestCase):
         )
         with self.assertRaises(ValueError):
             constraints("平台：Android", dict(platform="ios"))
+
+    def test_state_reset_and_conflicts(self):
+        state = update_business(
+            "点击事件怎么绑定", {}, dict(platform="android", version="2.0", component="button")
+        )
+        ios = update_business("那 iOS 呢？", state)
+        self.assertEqual(ios["platforms"], ["android", "ios"])
+        cleared = update_business("先不考虑版本限制", ios)
+        self.assertEqual(cleared["scope"], dict(platform="ios", component="button"))
+        self.assertEqual(update_business("平台不限", cleared)["scope"], dict(component="button"))
+        self.assertEqual(update_business("换个话题，MCP 是什么", cleared)["scope"], {})
+        with self.assertRaises(ValueError):
+            update_business("那 iOS 呢？", state, dict(platform="android"))
+
+    def test_repair_keeps_sources(self):
+        docs = [dict(index=i, text="证据" * 2000) for i in range(1, 9)]
+        messages = fit(draft_messages("问题", docs, "无依据" * 2000, "invalid_citations"))
+        payload = json.loads(messages[-1]["content"])
+        self.assertEqual(payload["question"], "问题")
+        self.assertEqual(len(payload["sources"]), 8)
+        self.assertTrue(all(payload["sources"].values()))
+
+    async def test_comparison_requires_both_sides(self):
+        service = AsyncMock()
+        service.search.side_effect = [
+            [dict(text="android", cosine=1, source="platform=android/a.md")],
+            [],
+        ]
+        with patch("app.agent.tools.kb_search.get_rag_service", return_value=service):
+            result = await run_kb_search(
+                '{"query":"button"}', top_k=4, scope=dict(platform=["android", "ios"])
+            )
+        self.assertEqual(result["error"], "incomplete_comparison")
+        self.assertFalse(result["kb_results"])
+
+    def test_budget_per_source_and_tool(self):
+        original = "【资料1】甲\n" + "超长" * 3000 + "\n\n【资料2】乙\n有效信息"
+        request = [
+            dict(role="system", content="规则"),
+            dict(role="user", content="现在的问题"),
+            dict(role="assistant", tool_calls=[{"id": "1"}]),
+            dict(role="tool", tool_call_id="1", content=original),
+        ]
+        tools = [dict(name="lookup", description="工具" * 30)]
+        with patch.multiple(settings, context_tokens=1600, output_tokens=400):
+            out = fit(request, tools)
+            self.assertIn("【资料2】乙\n有效信息", out[-1]["content"])
+            self.assertLessEqual(estimate(out, tools), 1200)
+            self.assertEqual(request[-1]["content"], original)
+
+    def test_fragment_budget_and_overflow(self):
+        data = dict(question="保留问题", claims=[dict(text="核验声明")])
+        sources = {1: '行"\n' * 5000, 9: "短证据"}
+        with patch.multiple(settings, context_tokens=1800, output_tokens=400):
+            messages, seen = evidence_messages("核验", data, sources, spans)
+            self.assertLessEqual(estimate(messages), 1400)
+            payload = json.loads(messages[-1]["content"])
+            self.assertEqual(payload["fragments"], spans(seen))
+            self.assertEqual(payload["fragments"]["9:1"], "短证据")
+            with self.assertRaises(ContextFull):
+                evidence_messages("核验", dict(question="问" * 1000), sources)
+
+    def test_bm25_long_question_and_hard_guards(self):
+        row = dict(question="PostgreSQL 索引 查询", text="索引原理", bm25_score=12)
+        query = "PostgreSQL 索引 查询 底层 组织 形式 性能 优化 结构 加速 机制"
+        with patch.multiple(settings, retrieval_mode="bm25", min_term_coverage=0.5, min_bm25=2):
+            self.assertEqual(classify(admit(query, [row], {}, set()))["band"], "medium")
+            self.assertFalse(admit(query, [row], {}, {"xr8991"}))
+            self.assertFalse(admit(query, [dict(row, bm25_score=1)], {}, set()))
+            self.assertFalse(admit(query, [dict(row, question="查询")], {}, set()))
+            self.assertEqual(admit(row["question"], [row], {}, set()), [row])
+
+    def test_scope_and_invalid_score_never_pass(self):
+        row = dict(text="XR8991", source="platform=ios/help.md", cosine=0.92)
+        self.assertFalse(admit("XR8991", [row], dict(platform="android"), {"xr8991"}))
+        self.assertEqual(len(admit("XR8991", [row], dict(platform="ios"), {"xr8991"})), 1)
+        for value in (None, float("inf"), float("nan")):
+            self.assertFalse(admit("query", [dict(row, cosine=value)], {}, set()))
 
     def test_budget(self):
         messages = [

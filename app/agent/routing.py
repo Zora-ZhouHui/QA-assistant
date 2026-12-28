@@ -1,12 +1,10 @@
 """CPU-only FAQ routing. Route to retrieval, never return an answer from this index."""
 
-import math
 import re
 import unicodedata
 from collections import Counter, defaultdict
 from functools import lru_cache
 
-from app.config import settings
 from app.services.faq_loader import load_all_faqs
 
 # Topic alone is not a lookup intent (e.g. "把 RAG 翻译成中文").
@@ -91,17 +89,6 @@ def question_index(path):
     return QuestionIndex(row.question for row in load_all_faqs(path))
 
 
-# Calibrated only on cosine scores from the public FAQ collection (see eval.run_routing).
-def calibrated_backend():
-    return (
-        settings.agent_policy
-        and settings.semantic_routing
-        and settings.retrieval_mode == "dense"
-        and settings.embedding_model == "BAAI/bge-small-zh-v1.5"
-        and not settings.rerank_enabled
-    )
-
-
 def internal_question(text):
     return bool(re.search(r"公司内部|我们公司|我司|内部工单|历史工单|自研框架|内部框架", text))
 
@@ -127,27 +114,3 @@ def intent(text):
     ):
         return "knowledge"
     return "model"
-
-
-def classify(rows, low=None, high=None, gap=None):
-    """The band estimates retrieval relevance, not factual correctness."""
-    if not rows:
-        return dict(band="empty")
-    if not calibrated_backend() or any(
-        r.get("collection") != "faq"
-        or type(r.get("score")) not in (int, float)
-        or not math.isfinite(r["score"])
-        for r in rows
-    ):
-        return dict(band="uncalibrated")
-    top = rows[0]["score"]
-    margin = round(top - rows[1]["score"], 4) if len(rows) >= 2 else None
-    low = settings.route_min_score if low is None else low
-    high = settings.route_high_score if high is None else high
-    gap = settings.route_min_gap if gap is None else gap
-    band = "medium"
-    if top < low:
-        band = "low"
-    elif top >= high and margin is not None and margin >= gap:
-        band = "high"
-    return dict(band=band, score=top, gap=margin)

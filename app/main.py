@@ -20,7 +20,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from app.agent.routing import calibrated_backend, question_index
+from app.services.retrieval.admission import calibrated_backend
+from app.agent.routing import question_index
 from app.api import routes_chat, routes_docs, routes_sessions
 from app.config import settings
 from app.core.embeddings import embedding_model_changed, stamp_embedding_model

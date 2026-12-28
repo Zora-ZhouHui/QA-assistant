@@ -35,6 +35,7 @@ class Run:
         self.committed = self.seq
         self.last = 0
         self.turn = None
+        self.business = {}
         self.changed = asyncio.Event()
         self.finished = False
         self.started = asyncio.Event()
@@ -199,7 +200,13 @@ class Manager:
                 if keyed:
                     self.check_capacity(sid)
                 config = [
-                    "langgraph-v3",
+                    "langgraph-v4-memory",
+                    settings.memory_turns,
+                    settings.context_tokens,
+                    settings.output_tokens,
+                    settings.min_cosine,
+                    settings.min_bm25,
+                    settings.min_term_coverage,
                     settings.semantic_routing,
                     settings.route_min_overlap,
                     settings.route_min_score,
