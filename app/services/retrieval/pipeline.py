@@ -96,17 +96,21 @@ class HybridRetriever:
         use_rerank = settings.rerank_enabled if use_rerank is None else use_rerank
 
         doc_ids = None
-        if scope:
+        if scope or "docs" in collections:
             from app.services.indexer import load_manifest
+            from app.services.publication import publication
 
-            collections = ("docs",)
-            doc_ids = {
-                e["doc_id"]
-                for e in load_manifest().list_all()
-                if scope.items() <= e.get("tags", {}).items()
-            }
-            if not doc_ids:
-                return []
+            entries = load_manifest().list_all()
+            if scope:
+                collections = ("docs",)
+            if scope or entries or settings.manifest_file.exists():
+                doc_ids = {
+                    e["doc_id"] for e in entries
+                    if (scope or {}).items() <= e.get("tags", {}).items()
+                    and publication(e.get("source", ""))["active"]
+                }
+                if not doc_ids and "faq" not in collections:
+                    return []
         # 查询向量只算一次，稠密侧与"补分"复用
         start = time.perf_counter()
         query_vec = self._embedder.embed_query(query)
@@ -119,7 +123,9 @@ class HybridRetriever:
             else max(top_k, settings.retrieval_candidate_k)
         )
         if doc_ids is not None:
-            pool = self._store.query(query_vec, k, doc_ids)
+            from app.services.retrieval.dense import DenseRetriever
+
+            pool = DenseRetriever(self._store).retrieve(query_vec, k, collections, doc_ids)
         else:
             pool = self._store.query_all(query_vec, k, collections)
         failed = pool[0].get("unavailable_collections", []) if pool else []

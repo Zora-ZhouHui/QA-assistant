@@ -26,7 +26,10 @@ class Assessment(Structured):
 
 def excerpts(documents):
     return {
-        doc["index"]: (f"{doc['scope']} " if doc.get("scope") else "") + doc["text"]
+        doc["index"]: (
+            "截图观察（仅支持可见差异，不能证明规范）：" if doc.get("collection") == "vision"
+            else f"{doc['scope']} " if doc.get("scope") else ""
+        ) + doc["text"]
         for doc in documents
     }
 

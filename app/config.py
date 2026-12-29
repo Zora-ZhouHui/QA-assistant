@@ -12,6 +12,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 class Settings(BaseSettings):
     faq_batch_size: PositiveInt = 64
+    document_channel: str = "stable"
+    retention_days: int = Field(0, ge=0, le=36500)
+    redact_sensitive: bool = False
+    retain_images: bool = True
+    faq_english_min_cosine: float = Field(0.35, ge=-1, le=1)
     database_url: str = ""
     mysql_public_key: str = ""
     rerank_candidates: PositiveInt = 8

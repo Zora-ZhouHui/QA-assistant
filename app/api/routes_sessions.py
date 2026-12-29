@@ -7,7 +7,12 @@
 
 import uuid
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field, ConfigDict
+from sqlalchemy import delete, insert, select
+
+from app.services.database import feedback, runs, stamp
+from app.services.privacy import redact
 
 from app.services.cases import Case, confirm, confirmed_ids, forget
 from app.services.memory import get_memory_service
@@ -46,16 +51,29 @@ async def delete_session(session_id: str) -> dict:
 
 
 @router.get("/{session_id}/messages")
-async def get_session_messages(session_id: str) -> dict:
-    """读取指定会话的全部历史消息（正序：旧→新）。
-
-    读全量归档而非 LLM 工作窗口，被压缩的早期消息也能查到。
-    """
+async def get_session_messages(
+    session_id: str,
+    limit: int = Query(40, ge=1, le=100),
+    before: int | None = Query(None, ge=1, le=2**63 - 1),
+) -> dict:
+    """最新一页起，按消息 ID 向前翻页，页内正序。"""
     try:
-        messages = await get_memory_service().load_archive(session_id)
+        messages, cursor = await get_memory_service().archive_page(session_id, limit, before)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"messages": messages, "confirmed": await confirmed_ids(session_id)}
+    ids = [m["run_id"] for m in messages if m.get("run_id")]
+    async with get_memory_service().engine.connect() as c:
+        reported = list(
+            await c.scalars(
+                select(feedback.c.rid).where(feedback.c.sid == session_id, feedback.c.rid.in_(ids))
+            )
+        )
+    return dict(
+        messages=messages,
+        next_before=cursor,
+        reported=reported,
+        confirmed=await confirmed_ids(session_id, ids),
+    )
 
 
 @router.get("/{session_id}/trace")
@@ -83,4 +101,41 @@ async def confirm_case(session_id: str, run_id: str, case: Case):
 @router.delete("/{session_id}/cases/{run_id}")
 async def withdraw_case(session_id: str, run_id: str):
     await forget(session_id, run_id)
+    return {"ok": True}
+
+
+class Correction(BaseModel):
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+    question: str = Field(min_length=1, max_length=4096)
+    correction: str = Field(min_length=2, max_length=3000)
+
+
+@router.put("/{session_id}/feedback/{run_id}")
+async def report(session_id: str, run_id: str, item: Correction):
+    """人工整理的复现问题和期望答案仅进入回归集，不参与在线检索。"""
+    async with get_memory_service().engine.begin() as c:
+        target = select(runs.c.rid).where(
+            runs.c.rid == run_id, runs.c.sid == session_id, runs.c.status == "completed"
+        )
+        if not await c.scalar(target.with_for_update()):
+            raise HTTPException(404, "未找到已完成的会话任务")
+        await c.execute(delete(feedback).where(feedback.c.rid == run_id))
+        await c.execute(
+            insert(feedback).values(
+                sid=session_id,
+                rid=run_id,
+                question=redact(item.question),
+                correction=redact(item.correction),
+                updated=stamp(),
+            )
+        )
+    return {"ok": True}
+
+
+@router.delete("/{session_id}/feedback/{run_id}")
+async def withdraw_feedback(session_id: str, run_id: str):
+    async with get_memory_service().engine.begin() as c:
+        await c.execute(
+            delete(feedback).where(feedback.c.sid == session_id, feedback.c.rid == run_id)
+        )
     return {"ok": True}

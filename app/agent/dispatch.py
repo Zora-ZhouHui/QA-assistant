@@ -214,7 +214,7 @@ async def merge(s: Turn, runtime: Runtime[Services]):
         messages[slot] = {**messages[slot], "content": content}
         runtime.stream_writer(event)
     fallback = ""
-    if unavailable and not agent.successful:
+    if unavailable and not agent.successful and not (s["scene"] == "design_compare" and not s["required"]):
         agent.stop = "kb_unavailable"
         fallback = "本地知识库服务暂不可用，无法核实答案。请稍后重试或提供相关资料。"
     strict = s["strict"]

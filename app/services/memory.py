@@ -21,6 +21,7 @@ from app.services.database import (
     dump,
     engine_for,
     events,
+    feedback,
     imports,
     initialize,
     messages,
@@ -29,6 +30,7 @@ from app.services.database import (
     stamp,
 )
 from app.services.graph_store import clear_graph
+from app.services.privacy import cache_dir, redact, redact_fields
 
 # session_id 白名单：只允许字母数字/_/-，长度 8-128。
 # UUID 满足此格式；这同时防住路径穿越（../ 等）。
@@ -105,7 +107,7 @@ class MemoryService:
                         await c.execute(
                             update(sessions)
                             .where(sessions.c.sid == d.name)
-                            .values(summary=summary.read_text(), cursor_id=cursor)
+                            .values(summary=redact(summary.read_text()), cursor_id=cursor)
                         )
                 for seq, e in enumerate(self._read_jsonl(d / "trace.jsonl")):
                     await c.execute(
@@ -114,7 +116,7 @@ class MemoryService:
                             rid="legacy-" + uuid.uuid4().hex,
                             seq=seq,
                             kind=e.get("type", "legacy"),
-                            payload=dump(e),
+                            payload=dump(redact_fields(e)),
                             stamp=stamp(),
                         )
                     )
@@ -126,7 +128,7 @@ class MemoryService:
             await c.execute(
                 insert(sessions).values(
                     sid=sid,
-                    title=archive[0]["content"][:30] or "截图提问",
+                    title=redact(archive[0]["content"])[:30] or "截图提问",
                     generation=uuid.uuid4().hex,
                     summary="",
                     size=len(archive),
@@ -142,10 +144,17 @@ class MemoryService:
         await c.execute(
             insert(messages),
             [
-                dict(sid=sid, archive=dump(a), context=dump(b))
+                dict(sid=sid, archive=dump(self.sanitize(a)), context=dump(self.sanitize(b)))
                 for a, b in zip(archive, contexts, strict=True)
             ],
         )
+
+    @staticmethod
+    def sanitize(message):
+        row = dict(message)
+        if not settings.retain_images:
+            row.pop("images", None)
+        return redact_fields(row)
 
     async def snapshot(self, sid, *, oldest=False):
         self._validate(sid)
@@ -220,21 +229,32 @@ class MemoryService:
             )
         return hits
 
-    async def load_archive(self, sid):
-        return await self.read(
-            sid, select(messages.c.archive).where(messages.c.sid == sid).order_by(messages.c.id)
-        )
+    async def archive_page(self, sid, limit=40, before=None):
+        self._validate(sid)
+        if not 1 <= limit <= 100:
+            raise ValueError("每页允许 1 至 100 条消息")
+        query = select(messages.c.id, messages.c.archive).where(messages.c.sid == sid)
+        if before is not None:
+            query = query.where(messages.c.id < before)
+        async with self.engine.connect() as c:
+            rows = (await c.execute(query.order_by(messages.c.id.desc()).limit(limit + 1))).all()
+        cursor = rows[limit - 1].id if len(rows) > limit else None
+        return [json.loads(r.archive) for r in reversed(rows[:limit])], cursor
 
-    async def load_trace(self, sid):
-        return await self.read(
+    async def load_archive(self, sid, limit=40, before=None):
+        return (await self.archive_page(sid, limit, before))[0]
+
+    async def load_trace(self, sid, limit=200):
+        rows = await self.read(
             sid,
             select(events.c.payload)
             .where(
                 events.c.sid == sid,
                 events.c.kind.not_in(["token", "vision_token", "done", "error", "run"]),
             )
-            .order_by(events.c.stamp, events.c.seq),
+            .order_by(events.c.stamp.desc(), events.c.seq.desc()).limit(limit),
         )
+        return rows[::-1]
 
     async def list_sessions(self):
         async with self.engine.connect() as c:
@@ -254,8 +274,17 @@ class MemoryService:
         self._validate(sid)
         async with self.engine.begin() as c:
             await clear_graph(c, select(runs.c.rid).where(runs.c.sid == sid))
-            for t in (cases, messages, events, runs, sessions):
+            for t in (feedback, cases, messages, events, runs, sessions):
                 await c.execute(delete(t).where(t.c.sid == sid))
+
+        directory = cache_dir(sid)
+        if directory.is_symlink():
+            raise OSError("拒绝清理符号链接目录")
+        if directory.is_dir():
+            for path in directory.glob("*.txt"):
+                path.unlink(missing_ok=True)
+            if not any(directory.iterdir()):
+                directory.rmdir()
 
     async def maybe_compress(self, session_id):
         mem, row, ids = await self.snapshot(session_id, oldest=True)
@@ -319,7 +348,7 @@ class MemoryService:
             return ""
         raw = "".join([token async for token in get_llm_client().stream_chat(prompt)])
         summary = Summary.model_validate_json(raw)
-        encoded = dump(summary.model_dump())
+        encoded = dump(redact_fields(summary.model_dump()))
         return encoded if len(encoded) <= 1200 else ""
 
 

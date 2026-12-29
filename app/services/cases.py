@@ -8,6 +8,7 @@ from sqlalchemy import delete, insert, select
 
 from app.services.database import cases, dump, events, runs, stamp
 from app.services.memory import get_memory_service
+from app.services.privacy import redact
 from app.services.retrieval.admission import codes
 
 
@@ -34,15 +35,16 @@ async def confirm(sid, rid, case):
         await c.execute(delete(cases).where(cases.c.rid == rid))
         await c.execute(
             insert(cases).values(
-                sid=sid, rid=rid, scope=dump(scope), updated=stamp(), **case.model_dump()
+                sid=sid, rid=rid, scope=dump(scope), updated=stamp(),
+                problem=redact(case.problem), solution=redact(case.solution)
             )
         )
         return True
 
 
-async def confirmed_ids(sid):
+async def confirmed_ids(sid, ids):
     async with get_memory_service().engine.connect() as c:
-        return list(await c.scalars(select(cases.c.rid).where(cases.c.sid == sid)))
+        return list(await c.scalars(select(cases.c.rid).where(cases.c.sid == sid, cases.c.rid.in_(ids))))
 
 
 async def forget(sid, rid):

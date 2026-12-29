@@ -11,6 +11,7 @@
 启动完成即可直接提问（见 app/services/indexer.py）。
 """
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -70,7 +71,12 @@ async def lifespan(app: FastAPI):
         try:
             await mem.open()
             async with index_lifespan(app):
-                yield
+                cleaner = asyncio.create_task(manager.retention_loop())
+                try:
+                    yield
+                finally:
+                    cleaner.cancel()
+                    await asyncio.gather(cleaner, return_exceptions=True)
         finally:
             await manager.close()
             await mem.engine.dispose()
