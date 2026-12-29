@@ -39,7 +39,6 @@ class Routing(unittest.TestCase):
         self.assertFalse(policy_for("不要用知识库，" + q, True, False).kb)
         self.assertFalse(policy_for("不要检索，" + q, True, False).web)
         self.assertFalse(policy_for("只查知识库，" + q, True, False).web)
-        self.assertFalse(policy_for(q, False, False, screenshot=True).required)
         self.assertTrue(policy_for("只联网，不要联网", True, False).blocked)
         self.assertTrue(policy_for("最新版本是什么", False, False).blocked)
         only = policy_for("只联网，" + q, True, False)
@@ -54,6 +53,32 @@ class Routing(unittest.TestCase):
 
 
 class GraphChecks(unittest.IsolatedAsyncioTestCase):
+    async def test_vision_order_and_literal_ocr(self):
+        seen = []
+        literal = "  <button>\n    # [资料1]\n"
+
+        async def stream(messages, **kwargs):
+            content = messages[0]["content"]
+            seen.append([part["image_url"]["url"] for part in content[1:]])
+            yield dict(type="token", content=literal)
+
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(settings, "data_dir", Path(tmp)),
+            patch.object(settings, "vision_model", "vision"),
+            patch.object(settings, "vision_cache_enabled", True),
+        ):
+            parser = VisionParser()
+            parser._llm = Mock(stream_chat_with_tools=stream)
+            for scene, images in [
+                ("ocr", ["a", "b"]),
+                ("ocr", ["a", "b"]),
+                ("design_compare", ["a", "b"]),
+                ("design_compare", ["b", "a"]),
+            ]:
+                self.assertEqual([x async for x in parser.stream_parse(images, scene)], [literal])
+            self.assertEqual(seen, [["a", "b"], ["a", "b"], ["b", "a"]])
+
     async def test_no_model_bypass_on_empty_auto_search(self):
         kb = AsyncMock(return_value={"kb_results": []})
         with (
@@ -94,7 +119,7 @@ class GraphChecks(unittest.IsolatedAsyncioTestCase):
             parser._llm = Mock(stream_chat_with_tools=stream)
             for cached in (False, True):
                 self.assertEqual(
-                    [x async for x in parser.stream_parse(["image"], "console_error")], ["ok"]
+                    [x async for x in parser.stream_parse(["image"], "ocr")], ["ok"]
                 )
                 self.assertEqual(parser.cache_hit, cached)
             with patch("app.services.vision._publish", side_effect=OSError):

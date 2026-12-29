@@ -55,6 +55,7 @@ class Turn(TypedDict, total=False):
     scene: str
     vision: dict
     observation: str
+    direct_done: bool
     question: str
     instruction: str
     web: bool
@@ -97,9 +98,8 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         instruction,
         s["web"],
         images,
-        screenshot=bool(s["scene"]),
-        protect_probe=strict or history or images,
-        explicit_only=bool(s.get("baseline") or s.get("scope") or recall),
+        protect_probe=strict or history or images or bool(s["scene"]),
+        explicit_only=bool(design or s.get("baseline") or s.get("scope") or recall),
     )
     baseline = s.get("baseline", False)
     previous = prior_business(memory)
@@ -130,7 +130,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
             reason = recall or ("scoped" if scope else "baseline")
             rule = TaskPolicy(False, ("kb_search",), reason=reason)
     if design and not rule.blocked:
-        query = "对比设计稿与页面的可见差异，引用截图观察。规范类结论须另引规范。 " + instruction
+        query = "对比各图相对图1的可见差异，引用截图观察。规范类结论须另引规范。 " + instruction
     if rule.blocked:
         business = previous
     required = list(rule.required)
@@ -220,8 +220,8 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     if fallback:
         agent.stop = "blocked"
     elif design:
-        docs = agent.add("vision", "设计稿对比", [
-            dict(collection="vision", source="设计稿与页面截图观察", text=s["observation"])
+        docs = agent.add("vision", "多图对比", [
+            dict(collection="vision", source="多图观察", text=s["observation"])
         ], 0)
         runtime.stream_writer(dict(type="sources", documents=docs, round=0, elapsed_ms=0))
     if not fallback and not design and strict and not ({"kb_search", "web_search"} & set(planned)):

@@ -15,7 +15,7 @@ from app.config import settings
 from app.core.contracts import SessionMemory
 from app.eval.run_citation import precision_recall
 from app.eval.run_e2e import evaluate, summarize
-from app.eval.run_vision import field_scores
+from app.eval.run_vision import compare, content_match
 from app.main import app
 from app.services.faq_loader import load_all_faqs
 from app.services.retrieval.faq_bm25 import faq_index
@@ -57,11 +57,14 @@ class Checks(unittest.TestCase):
         with self.assertRaises(ValueError):
             precision_recall([claim])
 
-    def test_fields(self):
-        self.assertEqual(
-            field_scores('{"line":"128"}', dict(line="128", file=None)), dict(line=True, file=False)
-        )
-        self.assertEqual(field_scores("broken", {"url": "abc"}), {"url": False})
+    def test_compare_fixtures(self):
+        self.assertTrue(content_match("ocr", "a  b", ["a b"]))
+        self.assertFalse(content_match("ocr", "ab", ["a b"]))
+        self.assertFalse(content_match("design_compare", "右移", ["变红"]))
+        images, _, gold = compare(4)
+        self.assertEqual(gold, ["不变", "右移"])
+        self.assertEqual(images[0], images[1])
+        self.assertNotEqual(images[1], images[2])
 
     def test_state(self):
         state = AgentState()

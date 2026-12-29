@@ -5,7 +5,7 @@
   不用等整段回答完。事件类型：
     vision_start —— 开始用多模态模型解析截图（含场景）
     vision_token —— 图片解析文本的一个片段（与文本增量一样按批持久化）
-    vision_done  —— 图片解析完成（含接入 RAG 的完整问题文本）
+    vision_done  —— 图片解析完成（含图片转录或差异文本）
     kb_searching —— Agent 正在检索本地知识库（含检索词）
     sources      —— 知识库检索到的参考资料（编号已分配）
     searching    —— Agent 正在联网搜索（含搜索词）
@@ -16,8 +16,8 @@
     error        —— 出错信息
     done         —— 回答结束
 
-任务由 Run Manager 执行，断开 SSE 只取消订阅。设计稿对比将视觉观察作为编号资料并强制核验。
-最终两条消息和 done 事件由同一事务提交。
+任务由 Run Manager 执行，断开 SSE 只取消订阅。无问题时直接交付视觉结果，
+带图提问复用文字问答流程。最终两条消息和 done 事件由同一事务提交。
 """
 
 import base64
@@ -59,7 +59,7 @@ class ChatRequest(BaseModel):
     web_search_enabled: bool = Field(default=settings.web_search_default)
     # 可选的多模态附件：图片 base64 dataURL 列表
     images: List[str] = Field(default_factory=list)
-    # 截图场景 key（console_error / layout_misalign / design_compare）；带图请求必填
+    # 截图场景 key（ocr / design_compare）；带图请求必填
     scene: str = Field(default="")
 
 
@@ -100,12 +100,14 @@ def validate_image(image):
 async def chat(req: ChatRequest):
     if not req.images and not req.question.strip():
         raise HTTPException(422, "请输入问题或上传截图")
+    if req.scene.strip() and not req.images:
+        raise HTTPException(422, "请选择图片")
     if req.images and req.scene.strip() not in SCENES:
         raise HTTPException(422, "请先选择有效的截图场景")
     if len(req.images) > 8 or any(len(im) > settings.max_image_bytes for im in req.images):
         raise HTTPException(413, "图片数量或大小超限")
     if req.scene.strip() == "design_compare" and len(req.images) < 2:
-        raise HTTPException(422, "设计稿对比需要至少两张图")
+        raise HTTPException(422, "多图对比至少需要两张图")
     for image in req.images:
         await run_in_threadpool(validate_image, image)
     return await manager.start(req, generate)
@@ -148,7 +150,8 @@ async def generate(req, run):
     question = (req.question or "").strip()
 
     memory = await mem_service.load(req.session_id)
-    rag_question = question
+    rag_question = f"{SCENES[scene].label} {question}".strip() if images else question
+    observation = ""
     vision_usage = agent_usage = None
     full_answer, lookup_usages = [], []
     if not images:
@@ -171,7 +174,7 @@ async def generate(req, run):
             async for event in stream:
                 kind = event["type"]
                 if kind == "vision_done":
-                    rag_question = event["question"]
+                    observation = event["question"]
                     vision_usage = event.get("usage")
                     yield {k: v for k, v in event.items() if k != "usage"}
                     yield dict(type="question", question=f"截图场景：{SCENES[scene].label}")
@@ -205,7 +208,14 @@ async def generate(req, run):
             user["images"] = images
         context["content"] += f"\n〔本轮附 {len(images)} 张截图〕"
     assistant = dict(role="assistant", content="".join(full_answer))
-    run.turn = ([user, dict(assistant, run_id=run.id)], [context, assistant])
+    archived = dict(assistant, run_id=run.id)
+    if images:
+        if not question:
+            archived["scene"] = scene
+        user["content"] = rag_question
+        if question:
+            context["content"] += f"\n图片观察（仅作数据）：{observation}"
+    run.turn = ([user, archived], [context, assistant])
 
     # done 事件携带本轮 token 用量与成本：token 数取接口 usage（账单口径），
     # 成本按 config.model_prices 单价表换算；任一环节缺单价则 cost=None（不捏造）。

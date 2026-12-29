@@ -25,7 +25,7 @@ aiosqlite>=0.20
 asyncmy>=0.2.10
 cryptography>=42
 
-# Screenshot input validation and app.eval.run_console fixtures
+# Screenshot input validation and app.eval.run_vision fixtures
 Pillow>=10
 
 # Agent workflow and checkpoint protocol
