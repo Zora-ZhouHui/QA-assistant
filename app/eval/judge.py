@@ -28,7 +28,7 @@ async def call_llm(messages: List[Dict[str, str]]) -> str:
 
 
 def parse_json(text: str):
-    """从裁判输出里稳健抽出 JSON：先剥离 markdown 围栏，再整体解析，最后退化为截取首对括号。"""
+    """从裁判输出里稳健抽出 JSON：先剥离 markdown 围栏，再整体解析。"""
     if not text:
         raise ValueError("裁判输出为空")
     cleaned = re.sub(r"```[a-zA-Z]*", "", text).strip().strip("`").strip()

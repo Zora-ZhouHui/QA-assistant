@@ -79,9 +79,7 @@ class Settings(BaseSettings):
     # 检索管线：dense=纯向量单路（默认）；hybrid=稠密 + BM25
     # 稀疏扩池（稀疏不改排序、只为给重排器更多候选）。见 app/services/retrieval/。
     # 注：重排关闭时 hybrid 与 dense 对 top_k 结果等价，故默认走 dense 避免无谓开销。
-    retrieval_mode: Literal["dense", "hybrid", "bm25", "rrf"] = (
-        "dense"  # dense | hybrid | bm25 (仅 FAQ)
-    )
+    retrieval_mode: Literal["dense", "hybrid", "bm25", "rrf"] = "dense"
     min_cosine: float = Field(0.45, ge=-1, le=1)
     min_term_coverage: float = Field(0.5, ge=0, le=1)
     min_bm25: float = Field(2.0, ge=0)
@@ -138,9 +136,6 @@ class Settings(BaseSettings):
 
     # FAQ 多数据源注册表：要增减 / 启停题库网站，直接编辑这个 JSON
     faq_sources_file: Path = PROJECT_ROOT / "faq_sources.json"
-
-    # D2L（动手学深度学习）文档站：爬虫入口
-    d2l_base_url: str = "https://zh.d2l.ai"
 
     @property
     def price_map(self) -> Dict[str, Dict[str, float]]:

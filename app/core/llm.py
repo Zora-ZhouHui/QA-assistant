@@ -143,9 +143,9 @@ class LLMClient:
                 await budget.settle(model_id, usage_seen)
         if finish == "length" and budget and cap is not None:
             budget.reject("模型输出达到长度限制，回答不完整")
+        # 以"是否真的收到过分片"为准（部分兼容层的 finish_reason 不规范）
         if finish in ("length", "content_filter") or (not finish and not usage_seen):
             raise RuntimeError("上游模型流未正常完成")
-        # 以"是否真的收到过分片"为准（部分兼容层的 finish_reason 不规范）
         if usage_seen:
             yield {"type": "usage", "usage": usage_seen, "model": model_id}
         if tool_acc:

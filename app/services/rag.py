@@ -3,7 +3,7 @@
 一条完整的问答链路：
   入库：data/ 目录下的知识文件 → 解析纯文本 → 切片 → bge 向量化 → 存入 Chroma
         （服务启动时由 app.services.indexer 自动完成，无需手动上传）
-  问答：问题向量化 → Chroma 相似度检索 top_k → 结果交给 Agent
+  问答：问题向量化 → 检索管线（见 app/services/retrieval/）取 top_k → 结果交给 Agent
         （消息组装、生成与联网工具循环见 app/agent/）
 
 本模块只负责入库与检索；提示词与消息组装在 app/agent/prompts.py。

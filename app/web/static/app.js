@@ -19,7 +19,7 @@ const sceneImageHintEl = document.getElementById('sceneImageHint');
 const sceneImageHintTextEl = document.getElementById('sceneImageHintText');
 const sceneAddImageBtn = document.getElementById('sceneAddImageBtn');
 
-// 场景 key → 显示名（与后端 app/agent/scenes.py 的 SCENE_LABELS 保持一致）
+// 场景 key → 显示名
 const SCENE_LABELS = {
   console_error: '控制台报错截图',
   layout_misalign: '布局错位截图',

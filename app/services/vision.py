@@ -25,10 +25,7 @@ def _publish(path, text):
 
 
 def _cache_key(images: List[str], scene: str, note: str) -> str:
-    """缓存 key：图片内容（逐张 sha256，按上传顺序）+ 场景 + 补充说明。
-
-    图片内容本身参与哈希——改图即换 key，不会返回旧图的解析结果。
-    """
+    """图片内容本身参与哈希——改图即换 key，不会返回旧图的解析结果。"""
     h = hashlib.sha256()
     for u in images:
         h.update(hashlib.sha256(u.encode()).digest())
