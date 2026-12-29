@@ -1,24 +1,11 @@
 """Tool-free, structured assessment of the evidence for each part of a question."""
 
 import json
-import re
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.agent.routing import internal_question
 from app.core.context import fit_evidence
-
-
-def complex_question(q):
-    if internal_question(q) or len(re.findall(r"[?？]+", q)) >= 2:
-        return True
-    return bool(
-        re.search(
-            r"对比|比较|区别|分别|同时|冲突|矛盾|以及|并且|为什么|如何解决|报错|故障|排查|修复|不生效|错误码|崩溃|根因|兼容性|失败原因",
-            q,
-        )
-    )
 
 
 class Structured(BaseModel):

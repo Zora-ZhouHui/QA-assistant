@@ -10,10 +10,17 @@ from typing import Annotated, Any, TypedDict
 
 from langgraph.runtime import Runtime
 
-from app.agent.evidence import assess, complex_question
+from app.agent.evidence import assess
 from app.services.scope import update_business, ambiguous_scope
 from app.core.context import fit, ContextFull
-from app.agent.policy import TaskPolicy, contextual_query, policy_for, prior_business, search_text
+from app.agent.policy import (
+    TaskPolicy,
+    contextual_query,
+    policy_for,
+    prior_business,
+    search_text,
+    split_queries,
+)
 from app.agent.prompts import build_system_messages
 from app.agent.state import AgentState
 from app.agent.tools import get_tools
@@ -74,7 +81,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     question, instruction = s["question"], s["instruction"]
     images = "vision_lookup" in runtime.context.executors
     memory = runtime.context.memory
-    forced = s["force_verify"] or settings.answer_mode == "strict"
+    strict = s["force_verify"] or settings.answer_mode == "strict"
     history = bool(memory and (memory.messages or memory.running_summary))
     request = re.match(
         r"^请?(?:查找|查阅|搜索|查询|回顾|查|检索)?(历史案例|已确认案例|会话历史|历史原文)[：:，,\s]+(.+)",
@@ -89,7 +96,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         s["web"],
         images,
         screenshot=bool(s["scene"]),
-        protect_probe=forced or history or images,
+        protect_probe=strict or history or images,
         explicit_only=bool(s.get("baseline") or s.get("scope") or recall),
     )
     baseline = s.get("baseline", False)
@@ -124,18 +131,9 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         business = previous
     required = list(rule.required)
     probe = rule.reason == "probe"
-    # Auto mode only enforces citation checks on knowledge tasks. Pure visual
-    # extraction and vision_lookup have no numbered sources to check.
-    strict = forced or (
-        settings.answer_mode == "auto"
-        and (complex_question(instruction) or rule.reason == "diagnose")
-        and (probe or bool({"kb_search", "web_search"}.intersection(required)))
-    )
-    if forced and not required and rule.kb and not rule.blocked:
+    if strict and not required and rule.kb and not rule.blocked:
         required = ["kb_search"]
         probe = False
-    if baseline and not forced:
-        strict = False
     planned = ["kb_search"] if probe else required
     schemas = get_tools(rule.web, include_vision_lookup=images)
     if rule.reason == "direct":
@@ -172,6 +170,18 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         )
     if "kb_search" in required:
         messages[0]["content"] += "必须依据指定工具获得的资料回答，不能从资料确定时请说明。"
+    subqueries = []
+    if (
+        "kb_search" in planned
+        and not (baseline or recall or s["scene"])
+        and settings.answer_mode != "fast"
+        and settings.query_rewrite
+    ):
+        subqueries = split_queries(query, question, settings.max_tool_calls - len(planned) + 1)
+        if subqueries:
+            messages[0]["content"] += (
+                "请按原问题逐项回答并标注对应资料。缺少依据的项单独说明，不影响其他有依据的项。"
+            )
     runtime.stream_writer(
         dict(
             type="policy",
@@ -179,6 +189,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
             strategy="single" if baseline else "agent",
             required=required,
             strict=strict,
+            subqueries=subqueries,
             reason="blocked" if rule.blocked else rule.reason,
             web=rule.web,
             kb=rule.kb,
@@ -189,9 +200,9 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         )
     )
     terms = {
-        "kb_search": task[:4096] if recall else search_text(query)[:4096],
-        "web_search": instruction[:512],
-        "vision_lookup": query[:4096],
+        "kb_search": subqueries or [(task if recall else search_text(query))[:4096]],
+        "web_search": [instruction[:512]],
+        "vision_lookup": [query[:4096]],
     }
     agent = AgentState()
     fallback = rule.blocked
@@ -202,7 +213,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
             "严格核验需要可引用的资料，请允许查库或调整提问。",
             "missing_evidence",
         )
-    elif "kb_search" in planned and not terms["kb_search"]:
+    elif "kb_search" in planned and not terms["kb_search"][0]:
         fallback, agent.stop = "请补充想查询的具体问题。", "clarify"
     elif (
         min(settings.search_max_rounds, settings.max_tool_calls, settings.max_consecutive_empty)
@@ -226,7 +237,7 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         repair=False,
         confidence="",
         verification="pending" if strict else "skipped",
-        pending=[[k, terms[k]] for k in planned]
+        pending=[[k, q] for k in planned for q in terms[k]]
         if not fallback and agent.stop == "completed"
         else [],
         fallback=fallback,
@@ -329,28 +340,26 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
     coverage = []
     needs_check = s["strict"] or (
         settings.evidence_check
-        and (
-            s["insufficient"]
-            or complex_question(s["question"])
-            or s["confidence"] in {"medium", "uncalibrated_probe"}
-        )
+        and (s["insufficient"] or s["confidence"] in {"medium", "uncalibrated_probe"})
     )
     if (
         not fallback
         and ambiguous_scope(agent.documents.values())
         and not any(isinstance(v, list) for v in s["scope"].values())
-        and not complex_question(s["question"])
+        and not needs_check
     ):
         status = agent.stop = "clarify"
         fallback = "同一组件存在多套适用条件，请指定平台和版本。"
     if (
         needs_check
-        and not pending
         and added
         and agent.documents
         and not fallback
         and (not s.get("baseline") or s["strict"])
     ):
+        # A partial first batch may also have a local retry queued. Let the
+        # assessment choose the gap before using any provisional evidence.
+        pending = []
         calls += 1
         try:
             decision = await asyncio.wait_for(

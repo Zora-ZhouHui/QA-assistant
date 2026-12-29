@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from app.services.retrieval.admission import calibrated_backend
+from app.services.retrieval.admission import calibrated_backend, codes
 from app.agent.routing import (
     intent,
     internal_question,
@@ -38,6 +38,37 @@ def search_text(query):
         count=1,
         flags=re.I,
     ).strip()
+
+
+def split_queries(query, question, budget):
+    """只拆有明确问句边界的本地查询。保留历史主题和筛选前缀，预算不足时整句检索。"""
+    original = search_text(query)
+    task = search_text(question)
+    if (
+        len(original) > 4096
+        or budget < 2
+        or not task
+        or not original.endswith(task)
+        or "://" in task
+        or "`" in task
+        or len(codes(task)) > 1
+    ):
+        return []
+    prefix = original.removesuffix(task)
+    parts = []
+    seen = set()
+    for raw in re.split(r"(?<=[？?])|[；;\n]+", task):
+        clause = search_text(raw.strip(" ，,。？?\t"))
+        key = " ".join(clause.casefold().split())
+        if not key or key in seen:
+            continue
+        if not raw.endswith(("?", "？")) and intent(clause) not in {"knowledge", "diagnose"}:
+            return []
+        if len(key) < 3 or len(parts) >= min(3, budget):
+            return []
+        seen.add(key)
+        parts.append(prefix + clause)
+    return parts if len(parts) > 1 else []
 
 
 def retry_query(query):

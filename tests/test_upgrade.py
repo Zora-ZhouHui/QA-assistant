@@ -290,7 +290,9 @@ class Upgrade(unittest.IsolatedAsyncioTestCase):
                 "app.agent.loop.get_llm_client", return_value=Mock(stream_chat_with_tools=generate)
             ),
         ):
-            events = [e async for e in AgentService().run_stream("根据知识库比较A和B")]
+            events = [
+                e async for e in AgentService().run_stream("根据知识库比较A和B", force_verify=True)
+            ]
         self.assertEqual(events[-1]["stop"], "conflicting")
         self.assertEqual(events[-1]["llm_calls"], 1)
 

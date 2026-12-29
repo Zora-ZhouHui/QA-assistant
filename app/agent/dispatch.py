@@ -196,8 +196,13 @@ async def merge(s: Turn, runtime: Runtime[Services]):
             ):
                 agent.seen.add((name, " ".join(q.casefold().split())))
                 rewritten = retry_query(q)
-                if rewritten and (name, rewritten.casefold()) not in agent.seen:
-                    pending = [[name, rewritten]]
+                if (
+                    rewritten
+                    and (name, rewritten.casefold()) not in agent.seen
+                    and [name, rewritten] not in pending
+                    and len(pending) + len(agent.calls) < settings.max_tool_calls
+                ):
+                    pending.append([name, rewritten])
             error = "没有新增证据" if rows else result.get("output") or "检索无结果"
             content = error + " 可改写关键词补查，不得虚构依据。"
             event = dict(

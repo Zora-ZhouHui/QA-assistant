@@ -6,7 +6,7 @@ from unittest.mock import AsyncMock, patch
 from test_reliability import Script
 
 from app.agent.loop import AgentService, replay
-from app.agent.policy import policy_for
+from app.agent.policy import policy_for, split_queries
 from app.services.retrieval.admission import classify
 from app.agent.routing import QuestionIndex
 from app.agent.tools import TOOL_EXECUTORS
@@ -191,13 +191,82 @@ class Verification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(tokens(events), "通用答案")
         self.assertFalse(any(e["type"] == "sources" for e in events))
 
-    async def test_auto_internal_or_multipart_needs_verification(self):
-        for q in ("我们公司的重试上限是多少？", "重试上限是多少？达到后会怎样？"):
-            events = await self.run_case(ENOUGH, CLAIM, GOOD, q=q, force=False)
-            self.assertEqual(events[-2]["verification"], "passed")
+    async def test_question_form_does_not_trigger_verification(self):
+        for q in (
+            "我们公司的重试上限是多少？",
+            "重试上限是多少？达到后会怎样？",
+            "根据知识库比较 A 和 B",
+            "为什么报错，如何排查？",
+        ):
+            events = await self.run_case(CLAIM, q=q, force=False)
+            self.assertEqual(events[-2]["verification"], "skipped")
+            self.assertEqual(events[-1]["llm_calls"], 1)
         self.kb.return_value = dict(kb_results=hits(0.2))
         events = await self.run_case(q="历史工单中的重试上限是多少？", force=False)
         self.assertEqual(events[-1]["stop"], "missing_evidence")
+
+    async def test_parallel_subqueries_share_sources_and_one_answer(self):
+        parts = ["agent的记忆机制有什么", "管理记忆的方案有什么"]
+        started = asyncio.Event()
+
+        async def search(arguments):
+            q = json.loads(arguments)["query"]
+            if q == parts[0]:
+                await asyncio.wait_for(started.wait(), 2)
+            else:
+                started.set()
+            rows = hits(0.86, 0.68)
+            rows[0]["id"] = q
+            return dict(kb_results=rows)
+
+        self.kb.side_effect = search
+        events = await self.run_case(CLAIM, q="？".join(parts), force=False)
+        self.assertEqual([e["query"] for e in events if e["type"] == "kb_searching"], parts)
+        docs = [d for e in events if e["type"] == "sources" for d in e["documents"]]
+        self.assertEqual([d["id"] for d in docs], [parts[0], "1", parts[1]])
+        self.assertEqual([d["index"] for d in docs], [1, 2, 3])
+        self.assertEqual(events[-1]["llm_calls"], 1)
+        self.assertEqual(events[-2]["verification"], "skipped")
+
+    async def test_subqueries_respect_budget_and_fast_mode(self):
+        q = "如何绑定事件？如何取消事件"
+        for options in (
+            dict(max_tool_calls=1),
+            dict(answer_mode="fast"),
+            dict(query_rewrite=False),
+        ):
+            with patch.multiple(settings, **options):
+                events = await self.run_case(CLAIM, q="只查知识库，" + q, force=False)
+                self.assertEqual([e["query"] for e in events if e["type"] == "kb_searching"], [q])
+        self.assertEqual(
+            split_queries("组件 " + q, q, 2), ["组件 如何绑定事件", "组件 如何取消事件"]
+        )
+        pair = "如何绑定事件；如何取消事件"
+        self.assertEqual(split_queries(pair, pair, 2), pair.split("；"))
+        for text in (
+            "如何配置？请简洁回答",
+            "如何配置？？",
+            "https://example.com?a=123",
+            "如何配置？如何配置？",
+        ):
+            self.assertEqual(split_queries(text, text, 3), [])
+
+    async def test_empty_subqueries_both_retry(self):
+        self.kb.side_effect = [{}, {}, dict(kb_results=hits(0.9, 0.6)), {}]
+        events = await self.run_case(CLAIM, q="只查知识库，如何绑定事件？如何取消事件", force=False)
+        self.assertEqual(
+            [e["query"] for e in events if e["type"] == "kb_searching" and e["round"] == 2],
+            ["绑定事件", "取消事件"],
+        )
+        self.assertEqual(tokens(events), CLAIM)
+
+    async def test_empty_branch_cannot_bypass_assessment(self):
+        self.kb.side_effect = [dict(kb_results=hits(0.61, 0.6)), {}]
+        events = await self.run_case(
+            ENOUGH, CLAIM, q="只查知识库，如何绑定事件？如何取消事件", force=False
+        )
+        self.assertEqual([e["status"] for e in events if e["type"] == "evidence"], ["sufficient"])
+        self.assertEqual(events[-2]["verification"], "skipped")
 
     async def test_no_probe_when_forbidden(self):
         for q in ["禁止使用知识库，怎么处理报错？", "请翻译：怎么处理报错？", "你好"]:

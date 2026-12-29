@@ -58,10 +58,10 @@ python -m app.eval.run_e2e --n 20 --seed 42 --natural --out data/eval_runs/natur
 |---|---|---|
 | AGENT_POLICY | true | 对常见中文来源要求、时效问题、历史图片追问执行规则。关闭后保留联网禁令 |
 | QUERY_REWRITE | true | 对含指代的追问补充上轮问题，允许依据缺失点自动补查本地资料 |
-| EVIDENCE_CHECK | true | 快速路径在中相关度、复杂问题和证据补查后检查覆盖，严格路径始终检查 |
+| EVIDENCE_CHECK | true | 普通路径在中相关度、未校准预查或补查缺口时检查覆盖，严格路径始终检查 |
 | SEMANTIC_ROUTING | true | 默认 BGE Dense 下启用预检索和相关度筛选 |
 | ROUTE_MIN_OVERLAP | 0.35 | 仅 FAQ 单轮场景，低于阈值跳过可选预检索，设为 0 关闭 |
-| ANSWER_MODE | auto | 自动分流，可选 fast 或 strict，单次请求可以强制核验 |
+| ANSWER_MODE | auto | 默认按需拆题，fast 保持整句检索，strict 或单次 force_verify 开启逐条核验 |
 | MAX_TOOL_CALLS | 6 | 单次请求的工具执行总上限，另外受 SEARCH_MAX_ROUNDS 和连续无进展限制 |
 | TOOL_TIMEOUT_SECONDS | 20 | 单次工具和证据检查等待上限，后台同步工作可能继续运行 |
 

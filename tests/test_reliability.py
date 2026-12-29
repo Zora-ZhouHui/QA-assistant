@@ -243,7 +243,10 @@ class Flows(unittest.IsolatedAsyncioTestCase):
 
     async def test_followup(self):
         kb = AsyncMock(side_effect=[dict(kb_results=[dict(id=k, text=k)]) for k in "ab"])
-        with patch.dict(TOOL_EXECUTORS, kb_search=kb):
+        with (
+            patch.dict(TOOL_EXECUTORS, kb_search=kb),
+            patch.object(settings, "answer_mode", "strict"),
+        ):
             events = await self.stream(
                 "根据知识库比较 A 和 B",
                 '{"status":"partial","query":"B"}',
@@ -275,7 +278,9 @@ class Flows(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["stop"], "blocked")
 
     async def test_clarification(self):
-        kb = AsyncMock(return_value=dict(kb_results=[dict(id="a", text="x")]))
+        kb = AsyncMock(
+            return_value=dict(kb_results=[dict(id="a", text="x", requires_assessment=True)])
+        )
         with patch.dict(TOOL_EXECUTORS, kb_search=kb):
             events = await self.stream(
                 "根据知识库比较A和B", '{"status":"clarify","missing":"平台版本"}'

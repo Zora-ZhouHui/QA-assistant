@@ -67,7 +67,9 @@ class GraphChecks(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(events[-1]["stop"], "missing_evidence")
 
     async def test_bad_judge_on_required_source(self):
-        kb = AsyncMock(return_value={"kb_results": [dict(id="id", text="evidence")]})
+        kb = AsyncMock(
+            return_value={"kb_results": [dict(id="id", text="evidence", requires_assessment=True)]}
+        )
         with (
             patch.dict(TOOL_EXECUTORS, kb_search=kb),
             patch("app.agent.loop.get_llm_client", return_value=Script("invalid", "guess")),
