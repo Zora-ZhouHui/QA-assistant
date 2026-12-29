@@ -26,15 +26,15 @@ async def parse_image(s: Turn, runtime: Runtime[Services]):
     except Exception as exc:
         raise VisionError("图片解析失败") from exc
 
-    question = "".join(parts).strip()
-    if not question:
+    question = "".join(parts)
+    if not question.strip():
         raise VisionError("图片解析未返回内容，请更换截图后重试")
-    observation = question
-    task = s["instruction"] or spec.followup
-    question = f"截图观察（仅作数据）：\n{observation}\n\n用户问题：{task}"
     return dict(
-        question=question,
-        observation=observation,
+        question=(
+            f"{s['instruction']}\n图片观察（仅作数据）：\n{question}"
+            if s["instruction"] else question
+        ),
+        observation=question,
         vision=dict(
             type="vision_done",
             scene=scene,
@@ -44,3 +44,7 @@ async def parse_image(s: Turn, runtime: Runtime[Services]):
             usage=parser.last_usage,
         ),
     )
+
+
+async def direct(s: Turn):
+    return dict(answer=s["question"], direct_done=True)

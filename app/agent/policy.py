@@ -83,7 +83,7 @@ def retry_query(query):
     return text
 
 
-def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False, explicit_only=False):
+def policy_for(text, web, has_image, *, protect_probe=False, explicit_only=False):
     original = text
     text = re.sub(r"\s+", "", text)
     local_only = re.search(r"(?:仅|只)(?:能)?" + _LOCAL, text, re.I)
@@ -119,11 +119,10 @@ def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False, e
         return TaskPolicy(web, tuple(required), kb=kb, reason="explicit")
     if explicit_only:
         return TaskPolicy(web, (), kb=kb)
-    if not screenshot:
-        task = intent(original)
-        if task == "direct":
-            return TaskPolicy(False, (), kb=False, reason="direct")
-    if kb and not screenshot:
+    task = intent(original)
+    if task == "direct":
+        return TaskPolicy(False, (), kb=False, reason="direct")
+    if kb:
         if internal_question(original):
             return TaskPolicy(web, ("kb_search",), reason="internal")
         index = question_index(settings.faqs_file)

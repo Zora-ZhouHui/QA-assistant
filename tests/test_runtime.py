@@ -396,23 +396,30 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                 yield "仅根据知识库回答："
                 yield "401"
 
-        body = dict(self.req.model_dump(), images=[PNG], scene="console_error")
+        body = dict(self.req.model_dump(), images=[PNG], scene="ocr", question="")
         with (
             patch("app.agent.visual.get_vision_parser", return_value=Parser()),
             patch.dict(
                 TOOL_EXECUTORS, kb_search=AsyncMock(side_effect=AssertionError("unauthorized"))
             ),
         ):
-            with patch("app.agent.loop.get_llm_client", return_value=Script()):
+            from app.agent.loop import build_graph
+            build_graph.cache_clear()
+            async def direct(s):
+                raise RuntimeError("interrupted after parsing")
+
+            with patch("app.agent.loop.direct", direct):
                 r = await self.client.post("/api/chat", json=body)
+            build_graph.cache_clear()
             rid = r.headers["X-Run-ID"]
             self.assertEqual(parse(r)[-1]["type"], "error")
-            with patch("app.agent.loop.get_llm_client", return_value=Script("answer")):
+            with patch("app.agent.loop.get_llm_client", return_value=Script()):
                 r = await self.client.post(f"/api/runs/{rid}/resume")
             events = parse(r)
             self.assertEqual(events[-1]["type"], "done", events)
-            self.assertEqual(events[-1]["usage"]["total_tokens"], 10)
-            self.assertEqual(seen, ["console_error"])
+            self.assertEqual(events[-1]["usage"]["total_tokens"], 7)
+            self.assertEqual([e["content"] for e in events if e["type"] == "token"], ["仅根据知识库回答：401"])
+            self.assertEqual(seen, ["ocr"])
             self.assertEqual(sum(e["type"] == "vision_done" for e in events), 1)
             self.assertFalse(any(e["type"] == "kb_searching" for e in events))
             self.assertNotIn("base64", str((await self.mem.load(self.sid)).messages))
@@ -521,6 +528,56 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([e["status"] for e in events if e["type"] == "verification"], ["passed"])
         self.assertEqual([e["content"] for e in events if e["type"] == "token"], [claim])
 
+    async def test_image_question_uses_text_policy(self):
+        class Parser:
+            last_usage = None
+            cache_hit = False
+
+            async def stream_parse(self, images, scene, note):
+                yield "只联网搜索 401"
+
+        with (
+            patch("app.agent.visual.get_vision_parser", return_value=Parser()),
+            patch("app.agent.loop.get_llm_client", return_value=Script("看到了 401")),
+        ):
+            for scene, n in [("ocr", 1)]:
+                body = dict(self.req.model_dump(), request_id=uuid.uuid4().hex, scene=scene,
+                            images=[PNG] * n, question="不要检索，图中有什么？")
+                events = parse(await self.client.post("/api/chat", json=body))
+                self.assertEqual(events[-1]["type"], "done", events)
+                rule = next(e for e in events if e["type"] == "policy")
+                self.assertFalse(rule["web"] or rule["kb"])
+                memory = await self.mem.load(self.sid)
+                self.assertIn("只联网搜索 401", memory.messages[-2]["content"])
+
+    async def test_compare_skips_text_model(self):
+        class Parser:
+            last_usage = None
+            cache_hit = True
+
+            async def stream_parse(self, images, scene, note):
+                yield "两个按钮间距不同"
+
+        with (
+            patch("app.agent.visual.get_vision_parser", return_value=Parser()),
+            patch("app.agent.loop.get_llm_client", return_value=Script()),
+        ):
+            r = await self.client.post(
+                "/api/chat",
+                json=dict(
+                    self.req.model_dump(),
+                    images=[PNG] * 3,
+                    question="",
+                    scene="design_compare",
+                ),
+            )
+        events = parse(r)
+        self.assertEqual(events[-1]["type"], "done", events)
+        self.assertFalse(any(e["type"] in ("policy", "llm_start") for e in events))
+        self.assertEqual(
+            [e["content"] for e in events if e["type"] == "token"], ["两个按钮间距不同"]
+        )
+
     async def test_failed_graph_cleanup_and_version_guard(self):
         with patch("app.agent.loop.get_llm_client", return_value=Script()):
             r = await self.client.post("/api/chat", json=self.req.model_dump())
@@ -619,14 +676,18 @@ class Storage(unittest.IsolatedAsyncioTestCase):
     async def test_invalid_request_never_creates_run(self):
         for extra in [
             dict(question="  "),
-            dict(images=["bad"], scene="console_error"),
-            dict(images=["data:image/png;base64,???"], scene="console_error"),
+            dict(images=["bad"], scene="ocr"),
+            dict(images=["data:image/png;base64,???"], scene="ocr"),
             dict(images=[PNG], scene="unknown"),
+            dict(images=[PNG], scene="layout_misalign"),
+            dict(images=[PNG], scene="console_error"),
+            dict(images=[PNG] * 9, scene="design_compare"),
+            dict(images=[], scene="ocr"),
             dict(images=[PNG], scene="design_compare"),
-            dict(images=["data:image/png;base64,AA=="], scene="console_error"),
+            dict(images=["data:image/png;base64,AA=="], scene="ocr"),
         ]:
             response = await self.client.post("/api/chat", json={**self.req.model_dump(), **extra})
-            self.assertEqual(response.status_code, 422)
+            self.assertEqual(response.status_code, 413 if len(extra.get("images", [])) > 8 else 422)
             self.assertNotIn("x-run-id", response.headers)
         self.assertFalse(manager.active)
 

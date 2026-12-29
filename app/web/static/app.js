@@ -9,21 +9,20 @@ const webSearchCheck = document.getElementById('webSearchCheck');
 const imageBtn = document.getElementById('imageBtn');
 const imageInput = document.getElementById('imageInput');
 const imagePreviewEl = document.getElementById('imagePreview');
-// 截图场景三选一弹窗
+// 截图场景二选一弹窗
 const sceneModalEl = document.getElementById('sceneModal');
 const sceneOptionsEl = document.getElementById('sceneOptions');
 const sceneNoteEl = document.getElementById('sceneNote');
 const sceneConfirmBtn = document.getElementById('sceneConfirm');
-// 设计稿对比缺图提示（需两张图：设计稿 + 页面截图）
+// 多图对比缺图提示（至少两张图）
 const sceneImageHintEl = document.getElementById('sceneImageHint');
 const sceneImageHintTextEl = document.getElementById('sceneImageHintText');
 const sceneAddImageBtn = document.getElementById('sceneAddImageBtn');
 
-// 场景 key → 显示名
+// 场景 key → 显示名（与后端 app/services/vision.py 的 SCENES 保持一致）
 const SCENE_LABELS = {
-  console_error: '控制台报错截图',
-  layout_misalign: '布局错位截图',
-  design_compare: '设计稿对比截图',
+  ocr: '文字识别与问答',
+  design_compare: '多图对比',
 };
 
 // 当前会话 id（存 localStorage，刷新后仍能回到同一会话）
@@ -79,29 +78,48 @@ async function addImageFiles(files) {
   if (pendingImages.length && sceneModalEl.hidden) {
     openSceneModal();
   } else if (!sceneModalEl.hidden) {
-    // 弹窗开着补图（如设计稿对比第二张）→ 刷新缺图提示与发送可用态
+    // 弹窗开着补图（如多图对比第二张）→ 刷新缺图提示与发送可用态
     refreshSceneConfirm();
   }
 }
 
-// ---------- 截图场景选择弹窗（上传图片后三选一） ----------
-// 场景所需最少图片数：设计稿对比需两张（设计稿 + 页面截图），其余一张
-function sceneMinImages(scene) {
-  return scene === 'design_compare' ? 2 : 1;
-}
+// ---------- 截图场景选择弹窗（上传图片后二选一） ----------
+const swapImages = document.getElementById('swapImages');
+swapImages.onclick = () => {
+  pendingImages.reverse();
+  renderImagePreview();
+  refreshSceneConfirm();
+};
 
-// 刷新底部缺图提示与"开始解析"可用态：设计稿对比缺图时提示补齐并禁用发送
 function refreshSceneConfirm() {
-  const need = sceneMinImages(selectedScene);
-  const missing = Math.max(0, need - pendingImages.length);
-  const showHint = selectedScene === 'design_compare' && missing > 0;
-
-  sceneConfirmBtn.disabled = !selectedScene || missing > 0;
-  sceneImageHintEl.hidden = !showHint;
-  if (showHint) {
-    sceneImageHintTextEl.textContent =
-      `设计稿对比需两张图：①设计稿 ②页面截图（当前 ${pendingImages.length}/${need}），请继续粘贴或点「添加图片」`;
-  }
+  const compare = selectedScene === 'design_compare';
+  const n = pendingImages.length;
+  const limit = 8;
+  sceneConfirmBtn.disabled = !selectedScene || !n || n > limit || (compare && n < 2);
+  sceneImageHintEl.hidden = false;
+  sceneAddImageBtn.hidden = n >= limit;
+  swapImages.hidden = !compare || n !== 2;
+  sceneImageHintTextEl.textContent = n > limit ? `请移除多余图片（${n}/${limit}）`
+    : compare ? '以图 1 为基准，请上传 2–8 张图。' : `已选 ${n} 张，最多 8 张`;
+  const list = document.getElementById('sceneImages');
+  list.replaceChildren();
+  pendingImages.forEach((src, i) => {
+    const label = compare && !i ? '图 1 · 基准' : `图 ${i + 1}`;
+    const item = document.createElement('div');
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = label;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.textContent = '移除';
+    remove.setAttribute('aria-label', '移除' + label);
+    remove.onclick = () => {
+      removePendingImage(i);
+      refreshSceneConfirm();
+    };
+    item.append(img, label, remove);
+    list.appendChild(item);
+  });
 }
 
 // 打开弹窗：清空选择，把输入框已有的文字带进"补充说明"（用户可能先打了字再传图）
@@ -130,8 +148,8 @@ sceneOptionsEl.addEventListener('click', (e) => {
 // 选定场景 → 关闭弹窗 → 带场景发起（补充说明作为 question 传给后端）
 sceneConfirmBtn.onclick = () => {
   if (!selectedScene) return;
-  // 设计稿对比图片不足时不发送，只刷新提示
-  if (sceneMinImages(selectedScene) > pendingImages.length) {
+  // 多图对比图片不足时不发送，只刷新提示
+  if (sceneConfirmBtn.disabled) {
     refreshSceneConfirm();
     return;
   }
@@ -204,7 +222,29 @@ function renderAnswerHTML(text, sourcesCount, withCitations) {
 // ---------- 消息渲染 ----------
 // bot/assistant 消息 = 头像 + 全宽正文（Markdown 渲染）；user 消息 = 右侧气泡（纯文本）
 // images 为可选附件（dataURL 列表），user 消息在文字下方渲染缩略图
-function addMessage(role, text, images) {
+function showOCR(el, text, complete) {
+  el.textContent = text;
+  el.style.whiteSpace = 'pre-wrap';
+  if (!complete) return;
+  const copy = document.createElement('button');
+  copy.className = 'image-add-btn';
+  copy.textContent = '复制文字';
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = '已复制';
+    } catch {
+      const range = document.createRange();
+      range.selectNodeContents(el);
+      window.getSelection().removeAllRanges();
+      window.getSelection().addRange(range);
+      copy.textContent = '已选中，请手动复制';
+    }
+  };
+  el.after(copy);
+}
+
+function addMessage(role, text, images, scene) {
   const div = document.createElement('div');
   div.className = `msg ${role === 'user' ? 'user' : 'bot'}`;
 
@@ -224,11 +264,13 @@ function addMessage(role, text, images) {
     body.className = 'msg-body';
     const answer = document.createElement('div');
     answer.className = 'answer-text';
-    // 历史消息：无检索资料面板，去掉 [资料N] 引用标记
-    const html = renderAnswerHTML(text, 0, false);
-    if (html !== null) answer.innerHTML = html;
-    else answer.textContent = text;
     body.appendChild(answer);
+    if (scene === 'ocr') showOCR(answer, text, true);
+    else {
+      const html = renderAnswerHTML(text, 0, false);
+      if (html !== null) answer.innerHTML = html;
+      else answer.textContent = text;
+    }
     div.append(avatar, body);
   }
 
@@ -925,7 +967,7 @@ async function loadSessionMessages(id, before = null) {
   // 后端返回正序（旧→新），直接逐条 append 即可；图片附件随消息一并回放
   const confirmed = new Set(data.confirmed);
   msgs.forEach((m, i) => {
-    const div = addMessage(m.role, m.content, m.images || null);
+    const div = addMessage(m.role, m.content, m.images || null, m.scene);
     if (m.role === 'assistant' && m.run_id) {
       caseButton(div.querySelector('.msg-body'), id, m.run_id, msgs[i - 1]?.content, confirmed.has(m.run_id), data.reported?.includes(m.run_id));
     }
@@ -1174,7 +1216,7 @@ async function sendQuestion(scene) {
 
   // 用户气泡：图片问答与纯文字问答统一，只含用户文字 + 图片；
   // 图片解析（vision）是模型侧行为，归属模型气泡的 thinking 区域。
-  addMessage('user', question, images.length ? images : null);
+  addMessage('user', scene ? [SCENE_LABELS[scene], question].filter(Boolean).join(' ') : question, images.length ? images : null);
   if (scene) {
     const label = SCENE_LABELS[scene] || '截图';
     logSceneStart(label);  // 右侧日志：先记"图片解析"节点并清空上一轮日志
@@ -1256,7 +1298,7 @@ async function sendQuestion(scene) {
               } else if (evt.type === 'vision_token') {
                 // 解析文本是模型中间产物，不再展示到聊天气泡（右侧日志已有记录）
               } else if (evt.type === 'vision_done') {
-                // 解析结束：thinking 恢复为"思考中…"，进入 Agent 工具循环
+                // 解析结束，等待正文或问答流程
                 if (thinking) thinking.innerHTML = '<span class="dot"></span><span class="dot"></span><span class="dot"></span> 思考中';
                 logVisionDone(evt.cached);
               } else if (['policy', 'guard', 'evidence', 'retrieval_quality', 'verification', 'result_check'].includes(evt.type)) {
@@ -1304,13 +1346,14 @@ async function sendQuestion(scene) {
                 if (!gotToken) {
                   removeThinking();
                   gotToken = true;
-                  // 无 llm_start 来源（例如提前拒答）：正文即最终答案，直接建"回答"节点。
+                  // 无 llm_start 来源（如多图对比直答）：正文即最终答案，直接建"回答"节点。
                   // 有 llm_start 时，该次调用是决策还是生成要等结果事件，故此处不动模型节点。
                   if (!llmStep) logAnswerStart(basisText());
                 }
                 fullText += evt.content;
                 // 每个 token 后重渲染 Markdown + 引用角标（文本量小，性能无压力）
-                answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
+                if (scene === 'ocr' && !question) showOCR(answerEl, fullText, false);
+                else answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
               } else if (evt.type === 'error') {
                 removeThinking();
                 logError(evt.message);
@@ -1325,7 +1368,8 @@ async function sendQuestion(scene) {
                 logAnswerDone();
                 logUsage(evt.usage, evt.cost, evt.budget);
                 // 最终完整渲染一次，保证闭合状态正确
-                if (fullText) answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
+                if (scene === 'ocr' && !question) showOCR(answerEl, fullText, true);
+                else if (fullText) answerEl.innerHTML = renderAnswerHTML(fullText, sourcesCount, true);
                 if (run && fullText) caseButton(body, sid, run, question);
                 // 回答结束，刷新会话列表（标题可能从"新会话"变为首条问题）
                 await loadSessions();

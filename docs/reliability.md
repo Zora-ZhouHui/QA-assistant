@@ -97,7 +97,7 @@ ROUTE_MIN_OVERLAP=0.35 python -m app.eval.run_routing --calibrate > /tmp/route-a
 
 ## 视觉评测
 
-控制台截图提示词要求输出 status_code、url、error_message、file、line、stack 字符串或 null。布局截图区分直接观察与 CSS 推测。设计稿对比仍直接回答。已有 vision_eval.json 可沿用 gold_facts，也可只标 gold_fields，例如 `{"status_code":"401","line":"128","file":null}`。字段精确匹配只统计已标字段，缺字段或无效 JSON 记错。没有完整视觉事实标注时不从召回率推算幻觉率。
+仅测 [OCR 与多图对比的转换质量、耗时和用量](vision-budget.md)。
 
 ## 面试复盘
 
