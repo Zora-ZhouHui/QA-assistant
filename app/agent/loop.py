@@ -21,13 +21,13 @@ from app.agent.flow import (
 )
 from app.agent.tools import TOOL_EXECUTORS
 from app.agent.tools.vision_lookup import make_executor
-from app.agent.visual import direct, parse_image
+from app.agent.visual import parse_image
 from app.config import settings
 from app.core.contracts import SessionMemory
 from app.core.llm import get_llm_client
 from app.services.graph_store import SQLGraphSaver
 from app.services.memory import get_memory_service
-from app.services.vision import SCENES
+from app.services.publication import still_published
 
 
 @lru_cache(maxsize=2)
@@ -35,7 +35,6 @@ def build_graph(engine=None):
     g = StateGraph(Turn, context_schema=Services)
     for node in (
         parse_image,
-        direct,
         policy,
         prescribe,
         model,
@@ -50,12 +49,7 @@ def build_graph(engine=None):
     g.add_conditional_edges(
         START, lambda s: "parse_image" if s["scene"] else "policy", ["parse_image", "policy"]
     )
-    g.add_conditional_edges(
-        "parse_image",
-        lambda s: "direct" if SCENES[s["scene"]].direct_answer else "policy",
-        ["direct", "policy"],
-    )
-    g.add_edge("direct", END)
+    g.add_edge("parse_image", "policy")
     for origin in ("policy", "evidence"):
         g.add_conditional_edges(origin, route, ["prescribe", "model", "finish"])
     g.add_edge("prescribe", "admit")
@@ -74,13 +68,13 @@ def replay(values):
     # The new attempt starts with an empty UI. Only replay committed node outputs.
     for doc in values.get("agent", {}).get("documents", []):
         yield dict(
-            type="sources" if doc["tool"] == "kb_search" else "web_sources",
+            type="sources" if doc["tool"] != "web_search" else "web_sources",
             documents=[doc],
             round=doc["retrieval_round"],
             elapsed_ms=0,
         )
     yield from values.get("lookups", [])
-    if values.get("answer") and not values.get("direct_done") and not values.get("strict"):
+    if values.get("answer") and not values.get("strict"):
         yield dict(type="token", content=values["answer"])
 
 
@@ -124,15 +118,16 @@ class AgentService:
         if run and run.resuming:
             previous = await graph.aget_state(config)
             if previous.values:
+                docs = previous.values.get("agent", {}).get("documents", [])
+                if not still_published(docs):
+                    raise RuntimeError("文档已失效，请重新提问")
                 initial = None
                 if previous.values.get("vision"):
                     vision_sent = True
                     yield previous.values["vision"]
                 for event in replay(previous.values):
                     yield event
-                if not previous.next and (
-                    previous.values.get("check") or previous.values.get("direct_done")
-                ):
+                if not previous.next and previous.values.get("check"):
                     final = previous.values
         if final is None:
             stream = graph.astream(
@@ -151,7 +146,7 @@ class AgentService:
                     if not vision_sent and data.get("vision"):
                         vision_sent = True
                         yield data["vision"]
-                    if data.get("check") or data.get("direct_done"):
+                    if data.get("check"):
                         final = data
             if not final:
                 raise RuntimeError("执行图未到达终态")
@@ -159,9 +154,6 @@ class AgentService:
                 yield dict(type="token", content=final["fallback"])
         if run:
             run.business = final.get("business", memory.business if memory else {})
-        if final.get("direct_done"):
-            yield dict(type="token", content=final["answer"])
-            return
         if final.get("strict"):
             # Delay delivery until the verified graph state is durable, even on resume.
             for line in final["answer"].splitlines(keepends=True):

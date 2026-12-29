@@ -708,7 +708,7 @@ function renderSourcesBlock(sources) {
 
     const tag = document.createElement('span');
     tag.className = `source-tag ${isWeb ? 'tag-web' : s.collection === 'faq' ? 'tag-faq' : 'tag-doc'}`;
-    tag.textContent = isWeb ? '网页' : s.collection === 'faq' ? 'FAQ' : '文档';
+    tag.textContent = isWeb ? '网页' : s.collection === 'faq' ? 'FAQ' : s.collection === 'vision' ? '截图' : '文档';
     nameWrap.appendChild(tag);
 
     // URL 来源渲染为可点击链接，文件来源为普通文本
@@ -737,6 +737,8 @@ function renderSourcesBlock(sources) {
       host.className = 'source-host';
       try { host.textContent = new URL(s.source).hostname; } catch (e) { host.textContent = ''; }
       card.appendChild(host);
+    } else if (s.collection === 'vision') {
+      // Visual observations have no retrieval score.
     } else if (s.rrf_score != null || (s.bm25_score != null && s.score == null)) {
       const label = document.createElement('span');
       label.className = 'source-score';
@@ -888,12 +890,33 @@ async function switchSession(id) {
   await loadSessions();
 }
 
-async function loadSessionMessages(id) {
-  const res = await fetch(`/api/sessions/${id}/messages`);
+async function loadSessionMessages(id, before = null) {
+  const suffix = before ? '?before=' + before : '';
+  const res = await fetch(`/api/sessions/${id}/messages${suffix}`);
+  if (!res.ok) throw new Error('会话加载失败');
   const data = await res.json();
-  messagesEl.innerHTML = '';
-  resetLog();  // 先恢复空状态，若该会话有轨迹则随后回放
-  setLogCollapsed(true);  // 历史会话自动收起日志面板
+  if (id !== currentSessionId) return;
+  const previous = document.createDocumentFragment();
+  const offset = messagesEl.scrollHeight - messagesEl.scrollTop;
+  if (before) {
+    messagesEl.querySelector('.older-page')?.remove();
+    previous.append(...messagesEl.childNodes);
+  } else {
+    messagesEl.replaceChildren();
+    resetLog();
+    setLogCollapsed(true);
+  }
+  if (data.next_before) {
+    const older = document.createElement('button');
+    older.className = 'case-action older-page';
+    older.textContent = '加载更早的消息';
+    older.onclick = async () => {
+      older.disabled = true;
+      try { await loadSessionMessages(id, data.next_before); }
+      catch { older.disabled = false; alert('加载失败，请重试'); }
+    };
+    messagesEl.append(older);
+  }
   const msgs = data.messages || [];
   if (!msgs.length) {
     renderChatWelcome();
@@ -904,11 +927,14 @@ async function loadSessionMessages(id) {
   msgs.forEach((m, i) => {
     const div = addMessage(m.role, m.content, m.images || null);
     if (m.role === 'assistant' && m.run_id) {
-      caseButton(div.querySelector('.msg-body'), id, m.run_id, msgs[i - 1]?.content, confirmed.has(m.run_id));
+      caseButton(div.querySelector('.msg-body'), id, m.run_id, msgs[i - 1]?.content, confirmed.has(m.run_id), data.reported?.includes(m.run_id));
     }
   });
   // 回放该会话的历史执行轨迹（有则渲染，替代空状态；面板仍保持收起，展开即可见）
-  await loadTraceForSession(id);
+  if (before) {
+    messagesEl.append(previous);
+    messagesEl.scrollTop = messagesEl.scrollHeight - offset;
+  } else await loadTraceForSession(id);
 }
 
 // 拉取并回放历史会话的执行轨迹；失败保持空状态，不影响历史消息展示。
@@ -916,7 +942,7 @@ async function loadTraceForSession(id) {
   try {
     const res = await fetch(`/api/sessions/${id}/trace`);
     const data = await res.json();
-    if (data.events && data.events.length) renderTrace(data.events);
+    if (id === currentSessionId && data.events?.length) renderTrace(data.events);
   } catch (e) {
     // 忽略：轨迹回放失败不阻断历史消息
   }
@@ -1076,7 +1102,31 @@ function renderChatWelcome() {
 }
 
 // ---------- 问答（SSE 流式） ----------
-function caseButton(body, sid, run, question, saved = false) {
+function caseButton(body, sid, run, question, saved = false, reported = false) {
+  const feedback = document.createElement('button');
+  feedback.className = 'case-action';
+  const feedbackLabel = () => reported ? '撤回纠错' : '回答有误';
+  feedback.textContent = feedbackLabel();
+  feedback.onclick = async () => {
+    const options = {method: reported ? 'DELETE' : 'PUT'};
+    if (!reported) {
+      const query = prompt('请输入可独立复现的问题，去除敏感信息。纠错将用于回归评测。', question || '')?.trim();
+      if (!query) return;
+      const correction = prompt('请输入期望答案（2 至 3000 字）')?.trim();
+      if (!correction) return;
+      options.headers = {'Content-Type': 'application/json'};
+      options.body = JSON.stringify({question: query, correction});
+    }
+    feedback.disabled = true;
+    try {
+      const response = await fetch(`/api/sessions/${sid}/feedback/${run}`, options);
+      if (!response.ok) throw new Error();
+      reported = !reported;
+      feedback.textContent = feedbackLabel();
+    } catch { alert('纠错更新失败，请检查字数或刷新后重试。'); }
+    finally { feedback.disabled = false; }
+  };
+  body.append(feedback);
   const button = document.createElement('button');
   button.className = 'case-action';
   const label = () => saved ? '撤回已确认案例' : '记录已解决案例';
@@ -1254,7 +1304,7 @@ async function sendQuestion(scene) {
                 if (!gotToken) {
                   removeThinking();
                   gotToken = true;
-                  // 无 llm_start 来源（如设计稿对比直答）：正文即最终答案，直接建"回答"节点。
+                  // 无 llm_start 来源（例如提前拒答）：正文即最终答案，直接建"回答"节点。
                   // 有 llm_start 时，该次调用是决策还是生成要等结果事件，故此处不动模型节点。
                   if (!llmStep) logAnswerStart(basisText());
                 }

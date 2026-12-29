@@ -72,7 +72,7 @@ class BM25Index:
             item = self._items[i]
             if collections and item.get("collection") not in collections:
                 continue
-            if doc_ids is not None and item.get("doc_id") not in doc_ids:
+            if doc_ids is not None and item.get("collection") != "faq" and item.get("doc_id") not in doc_ids:
                 continue
             cand = dict(item)
             cand["bm25_score"] = float(scores[i])

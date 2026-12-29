@@ -6,6 +6,7 @@ import re
 from app.config import settings
 from app.services.retrieval.sparse import _tokenize
 from app.services.scope import tags_for
+from app.services.publication import publication
 
 _CODE = re.compile(r"(?<![a-z0-9])[a-z]{2,}[-_]?\d{3,}(?![a-z0-9])", re.I)
 _NOISE = frozenset(
@@ -25,14 +26,21 @@ def valid_score(value, minimum):
     return type(value) in (float, int) and math.isfinite(value) and value >= minimum
 
 
+def english_query(query):
+    return not re.search(r"[一-鿿]", query) and len(re.findall(r"[A-Za-z]{2,}", query)) >= 2
+
+
 def admit(query, rows, scope, required):
     """每个对比组单独准入。长问句可凭多个有效词进入核验，不能仅靠高 BM25 分。"""
     sparse = settings.retrieval_mode == "bm25"
     tokens = terms(query) if sparse else set()
+    english = english_query(query)
     accepted = []
     for row in rows:
         text = row.get("text", "")
         if not text.strip() or (required and required - codes(text)):
+            continue
+        if row.get("collection") == "docs" and not publication(row.get("source", ""))["active"]:
             continue
         if scope:
             tags = tags_for(row.get("source", ""))
@@ -51,6 +59,13 @@ def admit(query, rows, scope, required):
                 anchors = [t for t in matched if len(t) > 1 and not t.isnumeric()]
                 if len(anchors) < 2 or (len(anchors) == 2 and max(map(len, anchors)) < 3):
                     continue
+                row = dict(row, requires_assessment=True)
+        elif english and row.get("collection") == "faq":
+            score = row.get("cosine", row.get("score"))
+            if not valid_score(score, settings.faq_english_min_cosine):
+                continue
+            # Weak matches require a judge, even when the normal routing band is low.
+            if score < max(settings.min_cosine, settings.route_min_score):
                 row = dict(row, requires_assessment=True)
         elif not valid_score(row.get("cosine", row.get("score")), settings.min_cosine):
             continue

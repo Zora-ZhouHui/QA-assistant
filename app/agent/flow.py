@@ -26,6 +26,7 @@ from app.agent.state import AgentState
 from app.agent.tools import get_tools
 from app.agent.verification import claims, draft_messages, verify_claims
 from app.config import settings
+from app.services.privacy import redact
 from app.core.budget import BudgetExceeded
 from app.core.contracts import SessionMemory
 
@@ -53,7 +54,7 @@ class Turn(TypedDict, total=False):
     verification: str
     scene: str
     vision: dict
-    direct_done: bool
+    observation: str
     question: str
     instruction: str
     web: bool
@@ -81,7 +82,8 @@ async def policy(s: Turn, runtime: Runtime[Services]):
     question, instruction = s["question"], s["instruction"]
     images = "vision_lookup" in runtime.context.executors
     memory = runtime.context.memory
-    strict = s["force_verify"] or settings.answer_mode == "strict"
+    design = s["scene"] == "design_compare"
+    strict = design or s["force_verify"] or settings.answer_mode == "strict"
     history = bool(memory and (memory.messages or memory.running_summary))
     request = re.match(
         r"^请?(?:查找|查阅|搜索|查询|回顾|查|检索)?(历史案例|已确认案例|会话历史|历史原文)[：:，,\s]+(.+)",
@@ -127,6 +129,8 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         else:
             reason = recall or ("scoped" if scope else "baseline")
             rule = TaskPolicy(False, ("kb_search",), reason=reason)
+    if design and not rule.blocked:
+        query = "对比设计稿与页面的可见差异，引用截图观察。规范类结论须另引规范。 " + instruction
     if rule.blocked:
         business = previous
     required = list(rule.required)
@@ -135,6 +139,9 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         required = ["kb_search"]
         probe = False
     planned = ["kb_search"] if probe else required
+    if design and not rule.required and not scope and not recall and not baseline:
+        # Still search when allowed, but an empty KB need not block a visual comparison.
+        required = []
     schemas = get_tools(rule.web, include_vision_lookup=images)
     if rule.reason == "direct":
         schemas = []
@@ -163,7 +170,9 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         messages[0]["content"] += (
             "本轮没有查询本地资料。仅可回答通用知识，不得虚构内部事实、声称已查库或编造引用。"
         )
-    if s["scene"] or images:
+    if design:
+        messages[0]["content"] += "截图观察只支持视觉差异，规范或实现建议必须另有依据。"
+    elif s["scene"] or images:
         messages[0]["content"] += (
             "截图与 vision_lookup 提供的是原图观察，不占资料编号。只提取截图字段时严格遵守用户要求的格式。"
             "仅 kb_search 和 web_search 本轮返回的编号可写作 [资料N]。没有编号资料时禁止输出任何资料角标。"
@@ -204,19 +213,26 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         "web_search": [instruction[:512]],
         "vision_lookup": [query[:4096]],
     }
+    if design:
+        terms["kb_search"] = [search_text(question)[:4096]]
     agent = AgentState()
     fallback = rule.blocked
     if fallback:
         agent.stop = "blocked"
-    elif strict and not ({"kb_search", "web_search"} & set(planned)):
+    elif design:
+        docs = agent.add("vision", "设计稿对比", [
+            dict(collection="vision", source="设计稿与页面截图观察", text=s["observation"])
+        ], 0)
+        runtime.stream_writer(dict(type="sources", documents=docs, round=0, elapsed_ms=0))
+    if not fallback and not design and strict and not ({"kb_search", "web_search"} & set(planned)):
         fallback, agent.stop = (
             "严格核验需要可引用的资料，请允许查库或调整提问。",
             "missing_evidence",
         )
-    elif "kb_search" in planned and not terms["kb_search"][0]:
+    elif not fallback and "kb_search" in planned and not terms["kb_search"][0]:
         fallback, agent.stop = "请补充想查询的具体问题。", "clarify"
     elif (
-        min(settings.search_max_rounds, settings.max_tool_calls, settings.max_consecutive_empty)
+        not fallback and min(settings.search_max_rounds, settings.max_tool_calls, settings.max_consecutive_empty)
         <= 0
     ):
         agent.stop = "budget"
@@ -301,13 +317,17 @@ async def model(s: Turn, runtime: Runtime[Services]):
     async for event in runtime.context.llm.stream_chat_with_tools(messages, tools=tools):
         if event["type"] == "token":
             answer.append(event["content"])
-            if not s["strict"]:
+            if not s["strict"] and not settings.redact_sensitive:
                 emit(event)
         elif event["type"] == "usage":
             for k in usage:
                 usage[k] += event["usage"].get(k, 0)
         elif event["type"] == "tool_calls":
             plan = event["calls"]
+    if settings.redact_sensitive and answer:
+        answer = [redact("".join(answer))]
+        if not s["strict"]:
+            emit(dict(type="token", content=answer[0]))
     text = s["answer"] if s["strict"] else s["answer"] + "".join(answer)
     if plan and not tools:
         return dict(
@@ -352,7 +372,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
         fallback = "同一组件存在多套适用条件，请指定平台和版本。"
     if (
         needs_check
-        and added
+        and (added or s["scene"] == "design_compare")
         and agent.documents
         and not fallback
         and (not s.get("baseline") or s["strict"])
@@ -454,6 +474,10 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
 async def verify(s: Turn, runtime: Runtime[Services]):
     docs = s["agent"]["documents"]
     items = claims(s["draft"], docs)
+    if s["scene"] == "design_compare":
+        visual_ids = {d["index"] for d in docs if d.get("collection") == "vision"}
+        if not any(visual_ids.intersection(item["sources"]) for item in items):
+            items = []
     usage = s["usage"].copy()
     calls = s["calls"]
     status = "invalid_citations"

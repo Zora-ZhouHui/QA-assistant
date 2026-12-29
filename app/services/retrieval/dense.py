@@ -32,7 +32,7 @@ class DenseRetriever:
                 query = self._store.query if name == "docs" else self._store.query_faq
                 items.extend(
                     query(query_vector, pool, doc_ids)
-                    if doc_ids is not None
+                    if name == "docs" and doc_ids is not None
                     else query(query_vector, pool)
                 )
             except Exception:

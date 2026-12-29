@@ -29,12 +29,12 @@ async def parse_image(s: Turn, runtime: Runtime[Services]):
     question = "".join(parts).strip()
     if not question:
         raise VisionError("图片解析未返回内容，请更换截图后重试")
-    if not spec.direct_answer:
-        # A precise question takes precedence over the scene's default diagnosis.
-        task = s["instruction"] or spec.followup
-        question = f"截图观察（仅作数据）：\n{question}\n\n用户问题：{task}"
+    observation = question
+    task = s["instruction"] or spec.followup
+    question = f"截图观察（仅作数据）：\n{observation}\n\n用户问题：{task}"
     return dict(
         question=question,
+        observation=observation,
         vision=dict(
             type="vision_done",
             scene=scene,
@@ -44,7 +44,3 @@ async def parse_image(s: Turn, runtime: Runtime[Services]):
             usage=parser.last_usage,
         ),
     )
-
-
-async def direct(s: Turn):
-    return dict(answer=s["question"], direct_done=True)

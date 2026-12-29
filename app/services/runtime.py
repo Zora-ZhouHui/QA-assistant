@@ -13,8 +13,9 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy import func, insert, select, update
 
 from app.config import settings
+from app.services.privacy import cache_session, redact, redact_fields
 from app.core.budget import RunBudget, current_budget
-from app.services.database import dump, events, runs, stamp
+from app.services.database import dump, events, runs, sessions, stamp
 from app.services.graph_store import clear_graph
 from app.services.memory import get_memory_service
 
@@ -23,6 +24,7 @@ log = logging.getLogger("roma.runtime")
 
 class Run:
     def __init__(self, row, resuming=False):
+        self.transient_images = False
         self.resuming = resuming
         self.save_lock = asyncio.Lock()
         self.id = row["rid"]
@@ -68,7 +70,7 @@ class Run:
                 sid=self.sid,
                 stamp=stamp(),
                 kind=event["type"],
-                payload=dump(event),
+                payload=dump(redact_fields(event)),
             )
         )
         now = asyncio.get_running_loop().time()
@@ -81,7 +83,7 @@ class Run:
         values = dict(seq=self.seq)
         if status:
             values["status"] = status
-            if status in ("completed", "cancelled") or (
+            if self.transient_images or status in ("completed", "cancelled") or (
                 status == "failed" and event.get("code") is None
             ):
                 values.update(input_json=None, checkpoint=None)
@@ -139,6 +141,35 @@ class Manager:
                 raise HTTPException(409, "会话执行中")
             await get_memory_service().delete_session(sid)
 
+    async def expire_sessions(self):
+        if not settings.retention_days:
+            return 0
+        cutoff = stamp() - settings.retention_days * 86400 * 10**9
+        activity = select(sessions.c.sid, sessions.c.updated.label("ts")).union_all(
+            select(runs.c.sid, runs.c.created)
+        ).subquery()
+        # Include failed runs without a corresponding completed chat.
+        query = (select(activity.c.sid).group_by(activity.c.sid)
+                 .having(func.max(activity.c.ts) < cutoff).limit(100))
+        async with self.lock:
+            async with self.db.connect() as c:
+                expired = list(await c.scalars(query))
+            removed = 0
+            for sid in expired:
+                if sid not in self.active:
+                    await get_memory_service().delete_session(sid)
+                    removed += 1
+            return removed
+
+    async def retention_loop(self):
+        while True:
+            try:
+                removed = await self.expire_sessions()
+            except Exception:
+                log.exception("会话留存清理失败")
+                removed = 0
+            await asyncio.sleep(1 if removed >= 100 else 3600)
+
     def check_capacity(self, sid):
         if sid in self.active:
             raise HTTPException(409, "当前会话正在回答，请稍后重试")
@@ -155,6 +186,11 @@ class Manager:
         data = req.model_dump(exclude={"request_id"})
         encoded = dump(data)
         digest = hashlib.sha256(encoded.encode()).hexdigest()
+        if settings.redact_sensitive:
+            req = req.model_copy(update={"question": redact(req.question)})
+            encoded = dump(dict(data, question=req.question))
+        if req.images and not settings.retain_images:
+            encoded = None  # no persisted retry payload
         request_id = req.request_id or uuid.uuid4().hex
         async with self.lock:
             await self.join_terminal(sid)
@@ -173,14 +209,15 @@ class Manager:
                         runs.c.created,
                     ]
                     if resume:
-                        columns.append(runs.c.checkpoint)
+                        columns.extend([runs.c.checkpoint, runs.c.input_json])
                     row = (
                         (await c.execute(select(*columns).where(runs.c.request_id == request_id)))
                         .mappings()
                         .first()
                     )
                 if row:
-                    if row["digest"] != digest or row["sid"] != sid:
+                    matches = row["input_json"] == encoded if resume else row["digest"] == digest
+                    if not matches or row["sid"] != sid:
                         raise HTTPException(409, "请求标识已用于不同输入")
                     if not resume:
                         latest = await c.scalar(
@@ -200,7 +237,11 @@ class Manager:
                 if keyed:
                     self.check_capacity(sid)
                 config = [
-                    "langgraph-v4-memory",
+                    "langgraph-v5-governance",
+                    settings.redact_sensitive,
+                    settings.retain_images,
+                    settings.faq_english_min_cosine,
+                    settings.document_channel,
                     settings.memory_turns,
                     settings.context_tokens,
                     settings.output_tokens,
@@ -250,6 +291,7 @@ class Manager:
                     )
                     await c.execute(insert(runs).values(**row))
             run = Run(row, resume)
+            run.transient_images = bool(req.images and not settings.retain_images)
             task = asyncio.create_task(self.produce(run, req, generate, resume))
             self.live[run.id] = run
             self.active[sid] = (run.id, task)
@@ -264,6 +306,7 @@ class Manager:
                 log.error("run persistence failed", exc_info=task.exception())
 
     async def produce(self, run, req, generate, resume):
+        cache_session.set(run.sid)
         budget = RunBudget(run)
         current_budget.set(budget)
         run.started.set()

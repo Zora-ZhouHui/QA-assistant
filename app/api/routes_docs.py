@@ -6,6 +6,7 @@
 from fastapi import APIRouter
 
 from app.services.indexer import load_manifest
+from app.services.publication import publication
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
@@ -13,4 +14,6 @@ router = APIRouter(prefix="/api/documents", tags=["documents"])
 @router.get("")
 def list_documents() -> dict:
     """知识文件列表（读索引清单，不依赖向量库）。"""
-    return {"documents": load_manifest().list_all()}
+    return {"documents": [
+        dict(row, publication=publication(row["source"])) for row in load_manifest().list_all()
+    ]}

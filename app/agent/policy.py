@@ -3,7 +3,7 @@
 import re
 from dataclasses import dataclass
 
-from app.services.retrieval.admission import calibrated_backend, codes
+from app.services.retrieval.admission import calibrated_backend, codes, english_query
 from app.agent.routing import (
     intent,
     internal_question,
@@ -134,7 +134,7 @@ def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False, e
             return TaskPolicy(web, ("kb_search",), reason="diagnose")
         if task == "knowledge" and calibrated_backend():
             overlap = None
-            if index.faq_only and settings.route_min_overlap and not protect_probe:
+            if index.faq_only and settings.route_min_overlap and not protect_probe and not english_query(original):
                 overlap = index.topic_overlap(original)
                 if overlap is not None and overlap < settings.route_min_overlap:
                     return TaskPolicy(web, (), kb=False, reason="skip_probe", overlap=overlap)

@@ -48,6 +48,11 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         (d / "messages.jsonl").write_text('{"role":"user","content":"legacy"}')
         self.mem = get_memory_service()
         await self.mem.open()
+
+        async def dispose_engine():
+            await self.mem.engine.dispose()
+
+        self.addAsyncCleanup(dispose_engine)
         self.client = await self.enterAsyncContext(
             httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://local")
         )
@@ -55,7 +60,6 @@ class Storage(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await manager.close()
         await self.mem.delete_session(self.sid)
-        await self.mem.engine.dispose()
 
     async def test_explicit_recall(self):
         other = uuid.uuid4().hex
@@ -413,7 +417,87 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(any(e["type"] == "kb_searching" for e in events))
             self.assertNotIn("base64", str((await self.mem.load(self.sid)).messages))
 
-    async def test_design_skips_text_model(self):
+    @unittest.skipIf(os.getenv("ROMA_TEST_DB"), "只在临时库测试清理")
+    async def test_governance(self):
+        from app.services.database import feedback, runs, sessions, events
+        from app.services.privacy import cache_dir
+        from sqlalchemy import update
+
+        self.enterContext(patch.multiple(settings, redact_sensitive=True, retain_images=False))
+        self.req.question = "请翻译 user@example.com"
+        with patch("app.agent.loop.get_llm_client", return_value=Script("联系 13800138000")):
+            response = await self.client.post("/api/chat", json=self.req.model_dump())
+        rid = response.headers["X-Run-ID"]
+        self.assertEqual(parse(response)[-1]["type"], "done", response.text)
+        self.assertNotIn("13800138000", response.text)
+        url = f"/api/sessions/{self.sid}"
+        feedback_url = f"{url}/feedback/{rid}"
+        item = dict(question="检查 192.168.1.2", correction="访问 https://internal/path")
+        self.assertEqual((await self.client.put(feedback_url, json=item)).status_code, 200)
+        self.assertEqual((await self.client.put(
+            feedback_url.replace(self.sid, "wrong_sid"), json=item
+        )).status_code, 404)
+        page = (await self.client.get(url + "/messages?limit=2")).json()
+        self.assertEqual(page["reported"], [rid])
+        self.assertNotIn("example.com", str(page))
+        self.assertEqual(len(page["messages"]), 2)
+        older = (await self.client.get(url + "/messages", params={
+            "before": page["next_before"]
+        })).json()
+        self.assertEqual(older["messages"][0]["content"], "legacy")
+        self.assertIsNone(older["next_before"])
+        self.assertEqual((await self.client.get(url + "/messages?limit=101")).status_code, 422)
+        async with self.mem.engine.connect() as c:
+            row = (await c.execute(select(feedback).where(feedback.c.rid == rid))).one()
+            self.assertEqual((row.question, row.correction), ("检查 [内网地址]", "访问 [链接]"))
+        await self.client.delete(feedback_url)
+        self.assertFalse((await self.client.get(url + "/messages")).json()["reported"])
+        await self.client.put(feedback_url, json=item)
+        cache = cache_dir(self.sid)
+        cache.mkdir(parents=True)
+        (cache / "example.txt").write_text("private")
+        async with self.mem.engine.begin() as c:
+            await c.execute(update(sessions).where(sessions.c.sid == self.sid).values(updated=1))
+            await c.execute(update(runs).where(runs.c.sid == self.sid).values(created=1))
+        with patch.object(settings, "retention_days", 1):
+            await manager.expire_sessions()
+        self.assertFalse(cache.exists())
+        self.assertEqual(await self.mem.load_archive(self.sid), [])
+        async with self.mem.engine.connect() as c:
+            for table in (feedback, runs, events):
+                self.assertIsNone(await c.scalar(select(table.c.rid).where(table.c.sid == self.sid)))
+
+    async def test_design_rejects_unverified_and_forgets_images(self):
+        from app.services.privacy import cache_dir
+        from test_verification import ENOUGH, BAD
+
+        class Vision:
+            async def stream_chat_with_tools(self, *args, **kwargs):
+                yield dict(type="token", content="按钮不一致 13800")
+                yield dict(type="token", content="138000")
+
+        claim = "按钮宽度差 99 像素。[资料1]"
+        with (
+            patch.multiple(settings, retain_images=False, redact_sensitive=True, vision_model="test"),
+            patch.dict(TOOL_EXECUTORS, kb_search=AsyncMock(return_value=dict(kb_results=[]))),
+            patch("app.services.vision.get_llm_client", return_value=Vision()),
+            patch("app.agent.loop.get_llm_client", return_value=Script(ENOUGH, claim, BAD, claim, BAD)),
+        ):
+            response = await self.client.post("/api/chat", json=dict(
+                self.req.model_dump(), images=[PNG] * 2, scene="design_compare"
+            ))
+        events = parse(response)
+        self.assertEqual(events[-1]["type"], "done", events)
+        self.assertEqual([e["status"] for e in events if e["type"] == "verification"],
+                         ["unsupported", "unsupported"])
+        self.assertNotIn("13800138000", response.text)
+        self.assertNotIn(claim, response.text)
+        self.assertNotIn(PNG, str(await self.mem.load_archive(self.sid)))
+        self.assertFalse(cache_dir(self.sid).exists())
+
+    async def test_design_verifies_observations(self):
+        from test_verification import ENOUGH, GOOD
+
         class Parser:
             last_usage = None
             cache_hit = True
@@ -421,24 +505,21 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             async def stream_parse(self, images, scene, note):
                 yield "两个按钮间距不同"
 
+        claim = "两个按钮间距不同。[资料1]"
+        kb = AsyncMock(return_value=dict(kb_results=[]))
         with (
+            patch.dict(TOOL_EXECUTORS, kb_search=kb),
             patch("app.agent.visual.get_vision_parser", return_value=Parser()),
-            patch("app.agent.loop.get_llm_client", return_value=Script()),
+            patch("app.agent.loop.get_llm_client", return_value=Script(ENOUGH, claim, GOOD)),
         ):
-            r = await self.client.post(
-                "/api/chat",
-                json=dict(
-                    self.req.model_dump(),
-                    images=[PNG] * 2,
-                    scene="design_compare",
-                ),
-            )
+            r = await self.client.post("/api/chat", json=dict(
+                self.req.model_dump(), images=[PNG] * 2, scene="design_compare"
+            ))
         events = parse(r)
         self.assertEqual(events[-1]["type"], "done", events)
-        self.assertFalse(any(e["type"] in ("policy", "llm_start") for e in events))
-        self.assertEqual(
-            [e["content"] for e in events if e["type"] == "token"], ["两个按钮间距不同"]
-        )
+        kb.assert_awaited_once()
+        self.assertEqual([e["status"] for e in events if e["type"] == "verification"], ["passed"])
+        self.assertEqual([e["content"] for e in events if e["type"] == "token"], [claim])
 
     async def test_failed_graph_cleanup_and_version_guard(self):
         with patch("app.agent.loop.get_llm_client", return_value=Script()):

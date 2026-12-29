@@ -16,8 +16,8 @@
     error        —— 出错信息
     done         —— 回答结束
 
-任务由 Run Manager 执行，断开 SSE 只取消订阅。设计稿对比直接使用视觉结果，
-其他入口走 Agent 工具循环。最终两条消息和 done 事件由同一事务提交。
+任务由 Run Manager 执行，断开 SSE 只取消订阅。设计稿对比将视觉观察作为编号资料并强制核验。
+最终两条消息和 done 事件由同一事务提交。
 """
 
 import base64
@@ -201,7 +201,8 @@ async def generate(req, run):
     user = dict(role="user", content=question)
     context = dict(role="user", content=rag_question, business=run.business)
     if images:
-        user["images"] = images
+        if settings.retain_images:
+            user["images"] = images
         context["content"] += f"\n〔本轮附 {len(images)} 张截图〕"
     assistant = dict(role="assistant", content="".join(full_answer))
     run.turn = ([user, dict(assistant, run_id=run.id)], [context, assistant])

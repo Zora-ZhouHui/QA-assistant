@@ -79,6 +79,14 @@ cases = table(
     Column("scope", body, nullable=False),
     Column("updated", BigInteger, index=True),
 )
+feedback = table(
+    "answer_feedback",
+    pk("rid"),
+    Column("sid", key, index=True),
+    Column("question", body, nullable=False),
+    Column("correction", body, nullable=False),
+    Column("updated", BigInteger, index=True),
+)
 imports = table("legacy_imports", pk("sid"))
 
 
