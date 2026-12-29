@@ -324,7 +324,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
     status, gap, follow = ("unverified" if added else "no_progress"), "", ""
     calls, usage = s["calls"], s["usage"].copy()
     fallback, insufficient = s["fallback"], s["insufficient"]
-    pending = []
+    pending = s["pending"]
     messages = [*s["messages"][:-1], s["messages"][-1].copy()]
     coverage = []
     needs_check = s["strict"] or (
@@ -345,6 +345,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
         fallback = "同一组件存在多套适用条件，请指定平台和版本。"
     if (
         needs_check
+        and not pending
         and added
         and agent.documents
         and not fallback
@@ -414,8 +415,10 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
     if agent.stop != "completed":
         pending = []
         messages[-1]["content"] += " 工具已收回，请基于已核实的证据回答或说明不足。"
-    if not fallback and (
-        set(s["required"]) - agent.successful or (s["strict"] and not agent.documents)
+    if (
+        not fallback
+        and not pending
+        and (set(s["required"]) - agent.successful or (s["strict"] and not agent.documents))
     ):
         agent.stop, fallback = (
             "missing_evidence",

@@ -101,6 +101,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
 
     async def test_business_survives_graph_cleanup(self):
         kb = AsyncMock(return_value={})
+        requests = []
         with (
             patch.dict(TOOL_EXECUTORS, kb_search=kb),
             patch.multiple(settings, retrieval_mode="dense", semantic_routing=False),
@@ -108,6 +109,7 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         ):
             for question in (
                 "Android 2.0 的 Button 组件怎么绑定点击事件？",
+                "默认值是多少？",
                 "那 iOS 呢？",
                 "两个平台有什么区别？",
             ):
@@ -115,7 +117,11 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                     "/api/chat", json=dict(session_id=self.sid, question=question)
                 )
                 self.assertEqual(parse(response)[-1]["type"], "done")
-        first, second, third = kb.await_args_list
+                requests.append(kb.await_args_list[0])
+                kb.reset_mock()
+        first, implicit, second, third = requests
+        self.assertEqual(implicit.kwargs["scope"], first.kwargs["scope"])
+        self.assertIn("默认值", second.args[0])
         self.assertEqual(first.kwargs["scope"]["platform"], "android")
         self.assertEqual(
             second.kwargs["scope"], dict(platform="ios", component="button", version="2.0")

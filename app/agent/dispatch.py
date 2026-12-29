@@ -8,6 +8,7 @@ from langgraph.runtime import Runtime
 from langgraph.types import Overwrite, Send
 
 from app.agent.flow import Services, Turn
+from app.agent.policy import retry_query
 from app.services.retrieval.admission import classify, codes, eligible
 from app.agent.state import AgentState, tool_query
 from app.config import settings
@@ -119,6 +120,7 @@ async def merge(s: Turn, runtime: Runtime[Services]):
     results = {r["slot"]: r for r in s["results"]}
     added, unavailable = 0, False
     confidence = ""
+    pending = []
     for job in s["jobs"]:
         slot, name, q = job["slot"], job["name"], job["query"]
         result, elapsed = results[slot]["result"], results[slot]["elapsed"]
@@ -182,6 +184,20 @@ async def merge(s: Turn, runtime: Runtime[Services]):
                 "exception",
             }:
                 unavailable = True
+            if (
+                name == "kb_search"
+                and name in s["required"]
+                and s["round_no"] == 1
+                and not rows
+                and result.get("error") in (None, "empty", "low_relevance")
+                and not s.get("baseline")
+                and not s.get("recall")
+                and settings.query_rewrite
+            ):
+                agent.seen.add((name, " ".join(q.casefold().split())))
+                rewritten = retry_query(q)
+                if rewritten and (name, rewritten.casefold()) not in agent.seen:
+                    pending = [[name, rewritten]]
             error = "没有新增证据" if rows else result.get("output") or "检索无结果"
             content = error + " 可改写关键词补查，不得虚构依据。"
             event = dict(
@@ -209,6 +225,7 @@ async def merge(s: Turn, runtime: Runtime[Services]):
         agent=agent.snapshot(),
         messages=messages,
         added=added,
+        pending=pending,
         probe=False,
         confidence=confidence,
         strict=strict,

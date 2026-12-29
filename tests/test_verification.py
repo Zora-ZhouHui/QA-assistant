@@ -120,10 +120,12 @@ class Verification(unittest.IsolatedAsyncioTestCase):
             self.kb.return_value = dict(kb_results=[])
             forced = await self.run_case(q=q)
             self.assertEqual(forced[-1]["stop"], "missing_evidence")
+            self.assertEqual(self.kb.await_count, 2)
+            self.kb.reset_mock()
             with patch("app.agent.loop.get_llm_client", return_value=Script("通用回答")):
                 events = [e async for e in AgentService().run_stream(q, memory=memory)]
             self.assertEqual(events[0]["reason"], "probe")
-            self.assertEqual(self.kb.await_count, 2)
+            self.kb.assert_awaited_once()
 
     async def test_semantic_probe_reused(self):
         events = await self.run_case(CLAIM, q="如何检测服务队列的拥塞程度？", force=False)
@@ -134,6 +136,13 @@ class Verification(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(tokens(events), CLAIM)
         self.assertEqual(events[-2]["verification"], "skipped")
+
+    async def test_empty_then_hit_still_verifies(self):
+        self.kb.side_effect = [dict(kb_results=[]), dict(kb_results=hits(0.86, 0.68))]
+        events = await self.run_case(ENOUGH, CLAIM, GOOD, q="请查知识库回答：重试上限是多少？")
+        self.assertEqual(self.kb.await_count, 2)
+        self.assertEqual(tokens(events), CLAIM)
+        self.assertEqual(events[-2]["verification"], "passed")
 
     async def test_sparse_candidates_need_assessment(self):
         self.kb.return_value = dict(

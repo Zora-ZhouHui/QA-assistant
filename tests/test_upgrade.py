@@ -158,6 +158,19 @@ class Upgrade(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             update_business("那 iOS 呢？", state, dict(platform="android"))
 
+    def test_implicit_followup_and_new_subject(self):
+        state = update_business("Android 2.0 的 Button 组件怎么绑定点击事件？", {})
+        for text in ("默认值是多少？", "支持哪些参数？", "怎么配置？", "取值范围呢？", "性能呢？"):
+            self.assertEqual(update_business(text, state)["scope"], state["scope"], text)
+        for text in ("Redis 的默认值是多少？", "换个话题，怎么使用？", "MCP 是什么？"):
+            self.assertEqual(update_business(text, state)["scope"], {}, text)
+        self.assertIn(
+            "ReAct",
+            contextual_query(
+                "怎么使用？", SessionMemory(business=update_business("什么是 ReAct", {}))
+            ),
+        )
+
     def test_repair_keeps_sources(self):
         docs = [dict(index=i, text="证据" * 2000) for i in range(1, 9)]
         messages = fit(draft_messages("问题", docs, "无依据" * 2000, "invalid_citations"))

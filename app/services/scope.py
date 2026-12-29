@@ -61,6 +61,15 @@ _FOLLOW = re.compile(
 )
 
 
+# 只匹配省略主语的属性追问，避免把“Redis 的默认值是多少”当作前一组件的属性。
+_PROPERTY_FOLLOW = re.compile(
+    r"(?:请问\s*)?(?:(?:默认值|默认配置|取值范围|返回值|参数类型|兼容性|使用限制)"
+    r"(?:是)?(?:多少|什么|哪些|怎样|怎么样|如何|有哪些)?"
+    r"|(?:怎么|如何)(?:用|使用|配置|设置|调用|修改|关闭|开启)"
+    r"|(?:有|支持)哪些(?:参数|属性|事件|平台|版本|限制)|有(?:什么|哪些)限制)[呢吗？?。！!\s]*"
+)
+
+
 def constraints(text, explicit=None, *, scoped=False):
     """合并标签、自然语言条件与 API 筛选，拒绝有歧义或互相冲突的条件。"""
     text = text.casefold()
@@ -95,10 +104,14 @@ def update_business(text, previous, explicit=None):
     scoped = bool(old.get("scope"))
     changes = constraints(text, explicit, scoped=scoped)
     compare = bool(_COMPARE.search(text))
+    implicit = bool(old and _PROPERTY_FOLLOW.fullmatch(text))
     follow = bool(_FOLLOW.match(text))
     clear = _CLEAR.findall(text)
     inherit = (
-        follow or bool(changes or clear) or (scoped and (compare or text.endswith(("呢", "呢？"))))
+        follow
+        or implicit
+        or bool(changes or clear)
+        or (scoped and (compare or text.endswith(("呢", "呢？"))))
     )
     scope = dict(old.get("scope", {})) if inherit else {}
     recent = list(old.get("platforms", [])) if inherit else []
@@ -128,7 +141,9 @@ def update_business(text, previous, explicit=None):
     if (
         inherit
         and old.get("topic")
-        and (follow or compare or clear or topic in ("", "呢", "怎么样"))
+        and (
+            follow or (implicit and not scoped) or compare or clear or topic in ("", "呢", "怎么样")
+        )
     ):
         topic = old["topic"]
     return dict(scope=scope, topic=topic[:240], platforms=recent[-2:])

@@ -61,7 +61,8 @@ class GraphChecks(unittest.IsolatedAsyncioTestCase):
             patch("app.agent.loop.get_llm_client", return_value=Script("guess")),
         ):
             events = [e async for e in AgentService().run_stream("如何设计 Agent 的记忆？")]
-        kb.assert_awaited_once()
+        self.assertEqual(kb.await_count, 2)
+        self.assertNotEqual(kb.await_args_list[0].args, kb.await_args_list[1].args)
         self.assertEqual(events[-1]["llm_calls"], 0)
         self.assertEqual(events[-1]["stop"], "missing_evidence")
 

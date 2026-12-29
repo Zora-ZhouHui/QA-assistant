@@ -170,6 +170,47 @@ class Flows(unittest.IsolatedAsyncioTestCase):
             events = await self.stream("请根据知识库回答这个问题")
         self.assertEqual(events[-1]["stop"], "missing_evidence")
 
+    async def test_empty_retry_keeps_scope_and_code(self):
+        for miss in ({"kb_results": []}, {"error": "low_relevance"}):
+            kb = AsyncMock(
+                side_effect=[miss, dict(kb_results=[dict(id="x", text="事件绑定 XR8991")])]
+            )
+            with (
+                patch.dict(TOOL_EXECUTORS, kb_search=kb),
+                patch.multiple(settings, retrieval_mode="dense", answer_mode="fast"),
+            ):
+                events = await self.stream(
+                    "Android 2.0 的 Button 组件如何设置点击回调 XR8991？", "成功[资料1]"
+                )
+            first, retry = kb.await_args_list
+            self.assertEqual(first.kwargs, retry.kwargs)
+            self.assertEqual(
+                retry.kwargs["scope"], dict(platform="android", version="2.0", component="button")
+            )
+            self.assertEqual(retry.kwargs["required_codes"], ["xr8991"])
+            self.assertIn("事件绑定", retry.args[0])
+            self.assertIn("XR8991", retry.args[0])
+            self.assertEqual(next(e for e in events if e["type"] == "sources")["round"], 2)
+            self.assertTrue(any(e.get("content") == "成功[资料1]" for e in events))
+
+    async def test_empty_retry_respects_limits(self):
+        for options in (
+            dict(search_max_rounds=1),
+            dict(max_tool_calls=1),
+            dict(max_consecutive_empty=1),
+            dict(query_rewrite=False),
+        ):
+            kb = AsyncMock(return_value={"kb_results": []})
+            with patch.dict(TOOL_EXECUTORS, kb_search=kb), patch.multiple(settings, **options):
+                events = await self.stream("请查知识库回答：如何设置点击回调？")
+            kb.assert_awaited_once()
+            self.assertEqual(events[-1]["stop"], "missing_evidence")
+        for reason in ("unavailable", "timeout", "incomplete_comparison"):
+            kb = AsyncMock(return_value={"error": reason})
+            with patch.dict(TOOL_EXECUTORS, kb_search=kb):
+                await self.stream("请查知识库回答：如何设置点击回调？")
+            kb.assert_awaited_once()
+
     async def test_instruction_without_question(self):
         kb = AsyncMock()
         with patch.dict(TOOL_EXECUTORS, kb_search=kb):

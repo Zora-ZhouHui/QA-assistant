@@ -40,6 +40,18 @@ def search_text(query):
     ).strip()
 
 
+def retry_query(query):
+    """首次查库空结果时做一次本地改写。无实质变化时不重试。"""
+    # 筛选条件由工具参数独立传递，去掉检索词中的重复标签。
+    text = re.sub(r"^(?:(?:platform|component|version)=(?:\[[^\]]+\]|\S+)\s+)+", "", query)
+    text = re.sub(r"(?:请问|请介绍一下|请解释一下|如何|怎么|怎样|是什么|是多少|有哪些)", " ", text)
+    text = text.replace("点击回调", "点击事件绑定")
+    text = " ".join(text.split()).strip(" ，。？！,?!")
+    if not text or text == " ".join(query.split()).strip(" ，。？！,?!"):
+        return ""
+    return text
+
+
 def policy_for(text, web, has_image, *, screenshot=False, protect_probe=False, explicit_only=False):
     original = text
     text = re.sub(r"\s+", "", text)
