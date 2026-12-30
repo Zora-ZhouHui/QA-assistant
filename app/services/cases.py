@@ -4,7 +4,7 @@ import json
 import re
 
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy import delete, insert, select
+from sqlalchemy import JSON, delete, insert, select, type_coerce
 
 from app.services.database import cases, dump, events, runs, stamp
 from app.services.memory import get_memory_service
@@ -66,8 +66,14 @@ async def recall(query, scope, k, identifiers):
     terms = features(query)
     if not terms:
         return []
+    # Bound the recent window within the requested scope, including on MySQL
+    # where the stored column is LONGTEXT containing JSON.
+    tags = type_coerce(cases.c.scope, JSON)
+    stmt = select(cases.c.rid, cases.c.scope, cases.c.problem, cases.c.solution)
+    for key, value in scope.items():
+        stmt = stmt.where(tags[key].as_string() == value)
     async with get_memory_service().engine.connect() as c:
-        rows = (await c.execute(select(cases).order_by(cases.c.updated.desc()).limit(500))).all()
+        rows = (await c.execute(stmt.order_by(cases.c.updated.desc()).limit(500))).all()
     hits = []
     for row in rows:
         tags = json.loads(row.scope)

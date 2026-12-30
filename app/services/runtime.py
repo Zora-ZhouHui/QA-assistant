@@ -14,8 +14,8 @@ from sqlalchemy import func, insert, select, update
 
 from app.config import settings
 from app.services.privacy import cache_session, redact, redact_fields
-from app.core.budget import RunBudget, current_budget
-from app.services.database import dump, events, runs, sessions, stamp
+from app.core.budget import BudgetExceeded, RunBudget, current_budget, unconfirmed_usage
+from app.services.database import dump, events, resume_block, runs, sessions, stamp
 from app.services.graph_store import clear_graph
 from app.services.memory import get_memory_service
 
@@ -61,18 +61,7 @@ class Run:
             raise
 
     async def _write(self, event, status):
-        self.seq += 1
-        event.update(seq=self.seq, run_id=self.id)
-        self.pending.append(
-            dict(
-                rid=self.id,
-                seq=self.seq,
-                sid=self.sid,
-                stamp=stamp(),
-                kind=event["type"],
-                payload=dump(redact_fields(event)),
-            )
-        )
+        self.pending.append(dict(event))
         now = asyncio.get_running_loop().time()
         if (
             event["type"] in ("token", "vision_token")
@@ -80,11 +69,42 @@ class Run:
             and now - self.last < 0.08
         ):
             return
-        values = dict(seq=self.seq)
+        # Adjacent plain text deltas in this still-private flush have no public
+        # IDs yet. Coalesce them before numbering, never across kinds or metadata.
+        batch = []
+        for delta in self.pending:
+            if (
+                batch
+                and delta["type"] in ("token", "vision_token")
+                and batch[-1]["type"] == delta["type"]
+                and delta.keys() == batch[-1].keys() == {"type", "content"}
+            ):
+                batch[-1]["content"] += delta["content"]
+            else:
+                batch.append(delta)
+        rows = []
+        for seq, item in enumerate(batch, self.seq + 1):
+            item.update(seq=seq, run_id=self.id)
+            rows.append(
+                dict(
+                    rid=self.id,
+                    seq=seq,
+                    sid=self.sid,
+                    stamp=stamp(),
+                    kind=item["type"],
+                    payload=dump(redact_fields(item)),
+                )
+            )
+        values = dict(seq=rows[-1]["seq"])
         if status:
             values["status"] = status
-            if self.transient_images or status in ("completed", "cancelled") or (
-                status == "failed" and event.get("code") is None
+            if (
+                self.transient_images
+                or status in ("completed", "cancelled")
+                or (
+                    status == "failed"
+                    and (not event.get("code") or event.get("resumable") is False)
+                )
             ):
                 values.update(input_json=None, checkpoint=None)
         mem = get_memory_service()
@@ -93,9 +113,10 @@ class Run:
                 await clear_graph(c, [self.id])
             if status == "completed":
                 await mem.append_rows(c, self.sid, *self.turn)
-            await c.execute(insert(events), self.pending)
+            await c.execute(insert(events), rows)
             await c.execute(update(runs).where(runs.c.rid == self.id).values(**values))
-        self.tail.extend((e["seq"], e["payload"]) for e in self.pending)
+        self.seq = values["seq"]
+        self.tail.extend((e["seq"], e["payload"]) for e in rows)
         self.committed = self.seq
         self.finished = bool(status)
         self.pending.clear()
@@ -110,18 +131,52 @@ class Manager:
         self.lock = asyncio.Lock()
         self.active = {}
         self.live = {}
-        self.background = set()
+        self.summaries = {}
+        self.summary_requested = set()
 
     @property
     def db(self):
         return get_memory_service().engine
 
     async def close(self):
-        tasks = [t for _, t in self.active.values()] + list(self.background)
+        tasks = [t for _, t in self.active.values()]
         for t in tasks:
             t.cancel("shutdown")
         await asyncio.gather(*tasks, return_exceptions=True)
+        # A producer may have committed its last turn during shutdown.
+        summaries = list(self.summaries.values())
+        for task in summaries:
+            task.cancel()
+        await asyncio.gather(*summaries, return_exceptions=True)
+        self.summaries.clear()
+        self.summary_requested.clear()
         self.lock = asyncio.Lock()
+
+    def schedule_summary(self, sid):
+        # Coalesce new turns while the previous summary is in flight. Read a fresh
+        # cursor on each pass so overlapping turns never summarize the same prefix.
+        self.summary_requested.add(sid)
+        if sid not in self.summaries:
+            self.summaries[sid] = asyncio.create_task(self.compress(sid))
+
+    async def compress(self, sid):
+        try:
+            while sid in self.summary_requested:
+                self.summary_requested.remove(sid)
+                await get_memory_service().maybe_compress(sid)
+        except Exception:
+            log.exception("会话摘要更新失败")
+        finally:
+            self.summaries.pop(sid, None)
+            self.summary_requested.discard(sid)
+
+    async def remove_session(self, sid):
+        task = self.summaries.pop(sid, None)
+        self.summary_requested.discard(sid)
+        if task:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await get_memory_service().delete_session(sid)
 
     async def join_terminal(self, sid):
         # SSE may deliver the terminal commit before the producer finalizes its
@@ -139,7 +194,7 @@ class Manager:
             await self.join_terminal(sid)
             if sid in self.active:
                 raise HTTPException(409, "会话执行中")
-            await get_memory_service().delete_session(sid)
+            await self.remove_session(sid)
 
     async def expire_sessions(self):
         if not settings.retention_days:
@@ -157,7 +212,7 @@ class Manager:
             removed = 0
             for sid in expired:
                 if sid not in self.active:
-                    await get_memory_service().delete_session(sid)
+                    await self.remove_session(sid)
                     removed += 1
             return removed
 
@@ -228,6 +283,8 @@ class Manager:
                         return self.stream(row["rid"], (latest or 1) - 1)
                     if row["status"] not in ("failed", "interrupted"):
                         raise HTTPException(409, "仅能恢复失败或中断的任务")
+                    if reason := resume_block(row, settings.execution_config()):
+                        raise HTTPException(409, reason)
                     if await c.scalar(
                         select(runs.c.rid).where(runs.c.sid == sid, runs.c.created > row["created"])
                     ):
@@ -236,44 +293,7 @@ class Manager:
                     raise HTTPException(404)
                 if keyed:
                     self.check_capacity(sid)
-                config = [
-                    "langgraph-v5-governance",
-                    settings.redact_sensitive,
-                    settings.retain_images,
-                    settings.faq_english_min_cosine,
-                    settings.document_channel,
-                    settings.memory_turns,
-                    settings.context_tokens,
-                    settings.output_tokens,
-                    settings.min_cosine,
-                    settings.min_bm25,
-                    settings.min_term_coverage,
-                    settings.semantic_routing,
-                    settings.route_min_overlap,
-                    settings.route_min_score,
-                    settings.route_high_score,
-                    settings.route_min_gap,
-                    settings.rerank_enabled,
-                    settings.answer_mode,
-                    settings.agent_policy,
-                    settings.web_search_allowed,
-                    settings.query_rewrite,
-                    settings.evidence_check,
-                    settings.retrieval_mode,
-                    settings.max_tool_calls,
-                    settings.max_consecutive_empty,
-                    settings.search_max_rounds,
-                    settings.llm_model,
-                    settings.embedding_model,
-                    settings.vision_model,
-                    settings.run_model_calls,
-                    settings.run_output_tokens,
-                    settings.run_cost_cny,
-                    settings.model_prices,
-                ]
                 if row:
-                    if json.loads(row["checkpoint"] or "{}").get("config") != config:
-                        raise HTTPException(409, "执行图版本或配置变化，请新建请求")
                     await c.execute(
                         update(runs).where(runs.c.rid == row["rid"]).values(status="running")
                     )
@@ -285,7 +305,7 @@ class Manager:
                         digest=digest,
                         status="running",
                         input_json=encoded,
-                        checkpoint=dump({"config": config}),
+                        checkpoint=dump({"config": settings.execution_config()}),
                         seq=0,
                         created=stamp(),
                     )
@@ -317,22 +337,22 @@ class Manager:
                 aclosing(generate(req, run)) as stream,
             ):
                 async for evt in stream:
-                    if evt["type"] in ("done", "error"):
-                        if budget.reason:
-                            evt = dict(type="error", code="budget_exceeded", message=budget.reason)
-                        evt["budget"] = budget.report()
+                    if evt["type"] in ("done", "error") and budget.reason:
+                        raise BudgetExceeded(budget.reason)
                     if evt["type"] == "done":
+                        evt["budget"] = budget.report()
                         current_budget.set(None)
                         await run.emit(evt, "completed")
-                        task = asyncio.create_task(get_memory_service().maybe_compress(run.sid))
-                        self.background.add(task)
-                        task.add_done_callback(self.background.discard)
+                        self.schedule_summary(run.sid)
                         return
                     if evt["type"] == "error":
-                        await run.emit(evt, "failed")
+                        await self.fail(run, budget, evt, "failed")
                         return
                     await run.emit(evt)
             raise RuntimeError("missing terminal event")
+        except BudgetExceeded as exc:
+            budget.reason = budget.reason or str(exc)
+            status = "failed"
         except asyncio.CancelledError as e:
             status = "cancelled" if e.args == ("user",) else "interrupted"
         except TimeoutError:
@@ -342,20 +362,40 @@ class Manager:
             status = "failed"
         if run.finished:
             return
-        # In case a storage exception aborted a flush, discard uncommitted tokens
-        # and roll the cursor back before writing the terminal event.
-        if run.pending:
-            run.seq -= len(run.pending)
-            run.pending.clear()
-        await run.emit(
+        # Failed writes never advance the committed cursor.
+        run.pending.clear()
+        await self.fail(
+            run,
+            budget,
             dict(
                 type="error",
                 code=status,
-                budget=budget.report(),
                 message="已停止" if status == "cancelled" else "运行中断，可尝试恢复",
             ),
             status,
         )
+
+    async def fail(self, run, budget, event, status):
+        reason = unconfirmed_usage(budget.data)
+        if status != "cancelled" and (reason or budget.reason):
+            budget.reason = reason or budget.reason
+            event.update(
+                code="budget_unconfirmed" if reason else "budget_exceeded",
+                message=f"{budget.reason}，本次任务无法继续，请重新提问",
+                resumable=False,
+            )
+        if run.transient_images and status != "cancelled" and event.get("resumable", True):
+            event["message"] = (
+                event["message"].removesuffix("，可尝试恢复") + "，请重新上传图片并提问"
+            )
+        event["resumable"] = bool(
+            status != "cancelled"
+            and not run.transient_images
+            and event.get("code")
+            and event.get("resumable", True)
+        )
+        event["budget"] = budget.report()
+        await run.emit(event, status)
 
     async def lookup(self, rid):
         async with self.db.connect() as c:
@@ -414,21 +454,6 @@ class Manager:
                 if not row:
                     return
                 if row.status != "running" and cursor >= row.seq:
-                    if row.status == "interrupted" and (
-                        not page or json.loads(page[-1].payload)["type"] != "error"
-                    ):
-                        yield (
-                            "data: "
-                            + dump(
-                                dict(
-                                    type="error",
-                                    code="interrupted",
-                                    run_id=rid,
-                                    message="服务重启，任务已中断，可恢复",
-                                )
-                            )
-                            + "\n\n"
-                        )
                     return
                 if len(page) < 128 and cursor >= row.seq:
                     if not changed:

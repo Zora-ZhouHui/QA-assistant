@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.services.json_file import write_json
 from app.core.vectorstore import get_vector_store
 from app.services.document_loader import SUPPORTED_EXTENSIONS
 from app.services.embedding_snapshot import get_snapshot
@@ -64,14 +65,7 @@ class IndexManifest:
             self._entries = json.loads(path.read_text(encoding="utf-8"))
 
     def _save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temp = self.path.with_suffix(".tmp")
-        temp.write_text(
-            json.dumps(self._entries, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-        temp.replace(self.path)
+        write_json(self.path, self._entries)
 
     def get(self, rel_path: str) -> Optional[Dict[str, Any]]:
         return self._entries.get(rel_path)

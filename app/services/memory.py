@@ -55,7 +55,7 @@ class MemoryService:
     # ---------- 路径与校验 ----------
     @staticmethod
     def _validate(session_id: str) -> None:
-        if not _SESSION_ID_RE.match(session_id):
+        if not _SESSION_ID_RE.fullmatch(session_id):
             raise ValueError(f"非法 session_id: {session_id!r}")
 
     @staticmethod
@@ -75,7 +75,7 @@ class MemoryService:
         )
         await initialize(self.engine)
         for d in settings.sessions_dir.iterdir():
-            if not d.is_dir() or not _SESSION_ID_RE.fullmatch(d.name):
+            if d.is_symlink() or not d.is_dir() or not _SESSION_ID_RE.fullmatch(d.name):
                 continue
             async with self.engine.begin() as c:
                 if await c.scalar(select(imports.c.sid).where(imports.c.sid == d.name)):
@@ -250,9 +250,10 @@ class MemoryService:
             select(events.c.payload)
             .where(
                 events.c.sid == sid,
-                events.c.kind.not_in(["token", "vision_token", "done", "error", "run"]),
+                events.c.kind.not_in(["token", "vision_token", "done", "run"]),
             )
-            .order_by(events.c.stamp.desc(), events.c.seq.desc()).limit(limit),
+            .order_by(events.c.stamp.desc(), events.c.seq.desc())
+            .limit(limit),
         )
         return rows[::-1]
 
@@ -273,9 +274,23 @@ class MemoryService:
     async def delete_session(self, sid):
         self._validate(sid)
         async with self.engine.begin() as c:
+            purge = settings.purge_legacy_files and await c.scalar(
+                select(imports.c.sid).where(imports.c.sid == sid)
+            )
             await clear_graph(c, select(runs.c.rid).where(runs.c.sid == sid))
             for t in (feedback, cases, messages, events, runs, sessions):
                 await c.execute(delete(t).where(t.c.sid == sid))
+
+        # Keep the import marker so a restored backup cannot repopulate this session.
+        if purge:
+            legacy = settings.sessions_dir / sid
+            if settings.sessions_dir.is_symlink() or legacy.is_symlink():
+                raise OSError("拒绝清理符号链接目录")
+            if legacy.is_dir():
+                for name in ("messages.jsonl", "archive.jsonl", "trace.jsonl", "summary.md"):
+                    (legacy / name).unlink(missing_ok=True)
+                if not any(legacy.iterdir()):
+                    legacy.rmdir()
 
         directory = cache_dir(sid)
         if directory.is_symlink():

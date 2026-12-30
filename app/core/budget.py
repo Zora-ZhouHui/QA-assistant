@@ -14,6 +14,16 @@ class BudgetExceeded(Exception):
     pass
 
 
+def unconfirmed_usage(data):
+    """未结算的请求只阻止相应的按量预算，不能在恢复时猜测已消费额度。"""
+    pending = data.get("unknown") or data.get("inflight")
+    if settings.run_cost_cny and (pending or data.get("unpriced")):
+        return "上一笔模型费用尚未确认"
+    if settings.run_output_tokens and pending:
+        return "上一笔模型用量尚未确认"
+    return None
+
+
 class RunBudget:
     def __init__(self, run):
         self.run = run
@@ -33,17 +43,15 @@ class RunBudget:
             d = self.data
             if d["calls"] >= settings.run_model_calls:
                 self.reject("模型调用次数已达上限")
+            if reason := unconfirmed_usage(d):
+                self.reject(reason)
             if settings.run_cost_cny:
                 if compute_cost(model, dict(prompt_tokens=1, completion_tokens=1)) is None:
                     self.reject("缺少有效模型单价，无法执行费用控制")
-                if d["unknown"] or d["inflight"] or d.get("unpriced"):
-                    self.reject("上一笔模型费用尚未确认")
                 if Decimal(d["cost"]) >= Decimal(str(settings.run_cost_cny)):
                     self.reject("已达到模型费用阈值")
             cap = None
             if settings.run_output_tokens:
-                if d["unknown"] or d["inflight"]:
-                    self.reject("上一笔模型用量尚未确认")
                 cap = settings.run_output_tokens - d["output"]
                 if cap <= 0:
                     self.reject("输出 Token 预算已用完")

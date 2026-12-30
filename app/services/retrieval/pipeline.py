@@ -36,7 +36,7 @@ def _dot(a: List[float], b: List[float]) -> float:
 
 def confident(pool):
     if len(pool) < 2:
-        return True
+        return False
     best = pool[0]["score"]
     return (
         best >= settings.rerank_min_score
@@ -58,19 +58,28 @@ def reciprocal_rank_fusion(*rankings):
 class HybridRetriever:
     def __init__(self) -> None:
         self._build_lock = threading.Lock()
+        self._retry_after = 0.0
         self._store = get_vector_store()
         self._embedder = get_embedder()
         self._sparse = get_bm25_index()
 
     # ---------- 稀疏索引 ----------
     def ensure_sparse(self, *, refresh=False) -> bool:
-        """确保 BM25 索引已构建（进程内只建一次）。返回是否可用。"""
-        if not refresh and self._sparse.is_built():
-            return True
+        """失败后等待冷却，显式刷新立即重试。等待锁的请求也要重新检查。"""
         with self._build_lock:
-            if not refresh and self._sparse.is_built():
-                return True
-            return self._build_sparse()
+            if not refresh:
+                if time.monotonic() < self._retry_after:
+                    return False
+                # A failed full read may leave an older, now stale index in memory.
+                if not self._retry_after and self._sparse.is_built():
+                    return True
+            try:
+                ok = self._build_sparse()
+            except Exception:
+                logger.exception("BM25 全量读取或构建失败")
+                ok = False
+            self._retry_after = 0.0 if ok else time.monotonic() + settings.sparse_retry_seconds
+            return ok
 
     def _build_sparse(self):
         items = self._store.iter_all()
@@ -89,10 +98,11 @@ class HybridRetriever:
         use_rerank: Optional[bool] = None,
         strict: bool = False,
         scope=None,
+        *,
+        full_rerank: bool = False,
     ) -> List[Candidate]:
         collections = collections or ("docs", "faq")
         mode = (mode or settings.retrieval_mode or "dense").strip().lower()
-        experiment = use_rerank is not None
         use_rerank = settings.rerank_enabled if use_rerank is None else use_rerank
 
         doc_ids = None
@@ -130,33 +140,36 @@ class HybridRetriever:
             pool = self._store.query_all(query_vec, k, collections)
         failed = pool[0].get("unavailable_collections", []) if pool else []
         if failed:
-            if strict or experiment:
+            if strict:
                 raise RuntimeError("检索实验中集合不可用")
             collections = tuple(c for c in collections if c not in failed)
 
         dense_done = time.perf_counter()
         # 稀疏只扩池：把稠密没召回、但词面精确命中的候选补进池子，
         # 让重排器有机会把它们提上来（不改动已有候选的稠密排序）
-        if mode == "rrf":
+        if mode in {"hybrid", "rrf"}:
             if not self.ensure_sparse():
-                raise RuntimeError("RRF 需要可用的 BM25 索引")
-            sparse = self._sparse.search(
-                query, settings.retrieval_candidate_k, collections, doc_ids
-            )
-            pool = reciprocal_rank_fusion(pool, sparse)
-        if mode == "hybrid" and self.ensure_sparse():
-            seen = {candidate_id(it) for it in pool}
-            for item in self._sparse.search(
-                query, settings.retrieval_candidate_k, collections, doc_ids
-            ):
-                if candidate_id(item) not in seen:
-                    seen.add(candidate_id(item))
-                    pool.append(item)
+                if strict or mode == "rrf":
+                    raise RuntimeError(f"{mode.upper()} 需要可用的 BM25 索引")
+            else:
+                sparse = self._sparse.search(
+                    query, settings.retrieval_candidate_k, collections, doc_ids
+                )
+                if mode == "rrf":
+                    pool = reciprocal_rank_fusion(pool, sparse)
+                else:
+                    seen = {candidate_id(it) for it in pool}
+                    for item in sparse:
+                        key = candidate_id(item)
+                        if key not in seen:
+                            seen.add(key)
+                            pool.append(item)
 
         # 展示用分：稀疏独有候选没有余弦分，按其"与稠密同口径"的文本补算，
         # 保证前端看到的 score 始终是可比的 0~1 相似度
         sparse_done = time.perf_counter()
-        self._fill_cosine(pool[:top_k] if mode == "rrf" and not use_rerank else pool, query_vec)
+        # 清除失配项后再取 top_k，RRF 可从后面的有效结果补齐。
+        self._fill_cosine(pool, query_vec, strict=strict)
         logger.debug(
             "mode=%s embed_ms=%.2f dense_ms=%.2f fusion_ms=%.2f fill_ms=%.2f",
             mode,
@@ -174,20 +187,22 @@ class HybridRetriever:
                 row["unavailable_collections"] = failed
         if use_rerank and pool:
             # Explicit offline experiments always rank the full pool.
-            if not experiment and settings.rerank_conditional and confident(pool):
-                return pool[:top_k]
-            candidates = pool if experiment else pool[: max(top_k, settings.rerank_candidates)]
-            if not rerank_gate.acquire(
-                timeout=settings.resource_wait_seconds if strict or experiment else 0
+            if (
+                not full_rerank
+                and settings.rerank_conditional
+                and (len(pool) == 1 or confident(pool))
             ):
-                if experiment or strict:
+                return pool[:top_k]
+            candidates = pool if full_rerank else pool[: max(top_k, settings.rerank_candidates)]
+            if not rerank_gate.acquire(timeout=settings.resource_wait_seconds if strict else 0):
+                if strict:
                     raise RerankUnavailable("重排容量不足")
                 logger.warning("重排繁忙，保留初排结果")
                 return pool[:top_k]
             try:
                 return get_reranker().rerank(query, candidates, top_k)
             except RerankUnavailable:
-                if experiment or strict:
+                if strict:
                     raise
                 logger.warning("重排不可用，保留初排结果")
             finally:
@@ -195,16 +210,32 @@ class HybridRetriever:
         return pool[:top_k]
 
     # ---------- 内部 ----------
-    def _fill_cosine(self, items: List[Candidate], query_vec: List[float]) -> None:
+    def _fill_cosine(self, items: List[Candidate], query_vec: List[float], *, strict=False) -> None:
         """按 collection 批量取已入库向量，避免反复编码长文本。"""
         for collection in ("docs", "faq"):
             missing = [
                 it for it in items if it.get("collection") == collection and it.get("score") is None
             ]
             if missing:
-                vectors = self._store.stored_embeddings(collection, [it["id"] for it in missing])
+                try:
+                    vectors = self._store.stored_embeddings(
+                        collection, [it["id"] for it in missing]
+                    )
+                except Exception:
+                    if strict:
+                        raise
+                    logger.exception("无法读取 %s 稀疏候选的向量，保留已有分数的候选", collection)
+                    continue
                 for item in missing:
-                    item["score"] = round(float(_dot(query_vec, vectors[item["id"]])), 4)
+                    vector = vectors.get(item["id"])
+                    if vector is not None and len(vector) == len(query_vec):
+                        item["score"] = round(float(_dot(query_vec, vector)), 4)
+        invalid = sum(it.get("score") is None for it in items)
+        if invalid:
+            if strict:
+                raise RuntimeError("稀疏索引与向量库不一致")
+            logger.warning("跳过 %d 条缺失向量或维度异常的稀疏候选", invalid)
+            items[:] = [it for it in items if it.get("score") is not None]
 
 
 @lru_cache
@@ -215,10 +246,10 @@ def get_retriever() -> HybridRetriever:
 def build_sparse_index() -> bool:
     """启动时预热 BM25 索引（在 lifespan 里放线程池调用）。
 
-    只有 hybrid 模式才会用到稀疏扩池；dense 模式跳过构建，避免无谓的
+    只有 hybrid 和 rrf 模式才会用到稀疏扩池；dense 模式跳过构建，避免无谓的
     中文分词与建索引开销（重排关闭时稀疏对 top_k 结果无影响）。
     """
     if (settings.retrieval_mode or "dense").strip().lower() not in {"hybrid", "rrf"}:
-        logger.info("检索模式非 hybrid，跳过 BM25 索引预热")
+        logger.info("当前模式跳过 BM25 索引预热")
         return False
     return get_retriever().ensure_sparse(refresh=True)

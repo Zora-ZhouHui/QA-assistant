@@ -40,7 +40,7 @@ async def run(llm):
         usage = dict(prompt_tokens=0, completion_tokens=0, total_tokens=0)
         row = dict(layer=layer, question=question, answer=answer, expected=expected, usage=usage)
         try:
-            async with asyncio.timeout(settings.tool_timeout_seconds):
+            async with asyncio.timeout(settings.verification_timeout_seconds):
                 if layer == "coverage":
                     verdict = await assess(llm, question, DOCUMENTS, usage)
                     accepted = verdict.status == "sufficient"

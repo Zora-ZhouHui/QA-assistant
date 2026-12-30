@@ -135,13 +135,14 @@ async def policy(s: Turn, runtime: Runtime[Services]):
         business = previous
     required = list(rule.required)
     probe = rule.reason == "probe"
-    if strict and not required and rule.kb and not rule.blocked:
-        required = ["kb_search"]
+    # A visual comparison can use its own observation as evidence. An optional
+    # lookup is still planned, but an empty result must not block that comparison.
+    strict_lookup = strict and not required and rule.kb and not rule.blocked
+    if strict_lookup:
         probe = False
-    planned = ["kb_search"] if probe else required
-    if design and not rule.required and not scope and not recall and not baseline:
-        # Still search when allowed, but an empty KB need not block a visual comparison.
-        required = []
+        if not design:
+            required = ["kb_search"]
+    planned = ["kb_search"] if probe or strict_lookup else required
     schemas = get_tools(rule.web, include_vision_lookup=images)
     if rule.reason == "direct":
         schemas = []
@@ -384,7 +385,7 @@ async def evidence(s: Turn, runtime: Runtime[Services]):
         try:
             decision = await asyncio.wait_for(
                 assess(runtime.context.llm, s["query"], agent.documents.values(), usage),
-                settings.tool_timeout_seconds,
+                settings.verification_timeout_seconds,
             )
             status, gap, follow = decision.status, decision.missing, decision.query.strip()
             coverage = [item.model_dump() for item in decision.coverage]
@@ -487,7 +488,7 @@ async def verify(s: Turn, runtime: Runtime[Services]):
         try:
             proofs = await asyncio.wait_for(
                 verify_claims(runtime.context.llm, s["query"], items, docs, usage),
-                settings.tool_timeout_seconds,
+                settings.verification_timeout_seconds,
             )
             status = "passed" if proofs else "unsupported"
         except BudgetExceeded:

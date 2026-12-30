@@ -61,6 +61,268 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         await manager.close()
         await self.mem.delete_session(self.sid)
 
+    async def test_restart_commits_one_interruption(self):
+        from app.services.database import events, initialize, runs, stamp
+
+        rid = uuid.uuid4().hex
+        async with self.mem.engine.begin() as c:
+            await c.execute(
+                runs.insert().values(
+                    rid=rid,
+                    request_id=rid,
+                    sid=self.sid,
+                    created=stamp(),
+                    status="running",
+                    seq=1,
+                    input_json="{}",
+                    checkpoint=json.dumps({"config": settings.execution_config()}),
+                )
+            )
+            await c.execute(
+                events.insert().values(
+                    rid=rid,
+                    sid=self.sid,
+                    seq=1,
+                    kind="run",
+                    payload='{"type":"run","seq":1}',
+                )
+            )
+        await initialize(self.mem.engine)
+        await initialize(self.mem.engine)
+        self.assertEqual((await manager.lookup(rid))["seq"], 2)
+        replay = await self.client.get(f"/api/runs/{rid}/events?after=1")
+        self.assertIn("id: 2\n", replay.text)
+        self.assertEqual(parse(replay)[0]["code"], "interrupted")
+        self.assertTrue(parse(replay)[0]["resumable"])
+        self.assertEqual(await self.mem.load_trace(self.sid), parse(replay))
+        self.assertEqual((await self.client.get(f"/api/runs/{rid}/events?after=2")).text, "")
+
+    async def test_stale_reservation_after_crash(self):
+        from app.services.database import initialize, runs, stamp
+
+        with patch.object(settings, "run_output_tokens", 50):
+            rid = uuid.uuid4().hex
+            state = dict(
+                config=settings.execution_config(),
+                budget=dict(calls=1, output=0, cost="0", unknown=False, inflight=1),
+            )
+            async with self.mem.engine.begin() as c:
+                await c.execute(
+                    runs.insert().values(
+                        rid=rid,
+                        request_id=self.req.request_id,
+                        sid=self.sid,
+                        created=stamp(),
+                        status="running",
+                        input_json=self.req.model_dump_json(exclude={"request_id"}),
+                        checkpoint=json.dumps(state),
+                        seq=0,
+                    )
+                )
+            await initialize(self.mem.engine)
+            events = parse(await self.client.get(f"/api/runs/{rid}/events"))
+            self.assertFalse(events[0]["resumable"])
+            self.assertIn("尚未确认", events[0]["message"])
+            self.assertEqual((await self.client.post(f"/api/runs/{rid}/resume")).status_code, 409)
+            self.assertEqual((await manager.lookup(rid))["seq"], 1)
+
+    async def test_resume_without_creation_time(self):
+        from app.services.database import runs
+
+        with patch("app.agent.loop.get_llm_client", return_value=Script()):
+            resp = await self.client.post("/api/chat", json=self.req.model_dump())
+        rid = resp.headers["X-Run-ID"]
+        async with self.mem.engine.begin() as c:
+            await c.execute(runs.update().where(runs.c.rid == rid).values(created=None))
+        retry = await self.client.post(f"/api/runs/{rid}/resume")
+        self.assertEqual(retry.status_code, 409)
+        self.assertIn("缺少任务创建时间", retry.json()["detail"])
+
+    async def test_unconfirmed_budget_does_not_loop(self):
+        from app.core.budget import current_budget
+
+        class LostUsage:
+            async def stream_chat_with_tools(self, messages, tools):
+                budget = current_budget.get()
+                await budget.reserve("mock")
+                await budget.settle("mock", None)
+                yield dict(type="token", content="partial")
+                raise RuntimeError("lost usage")
+
+        with (
+            patch.object(settings, "run_output_tokens", 100),
+            patch("app.agent.loop.get_llm_client", return_value=LostUsage()),
+        ):
+            r = await self.client.post("/api/chat", json=self.req.model_dump())
+            rid = r.headers["X-Run-ID"]
+            event = parse(r)[-1]
+            self.assertEqual(event["code"], "budget_unconfirmed")
+            self.assertFalse(event["resumable"])
+            self.assertEqual(event["budget"]["calls"], 1)
+            self.assertEqual((await self.client.post(f"/api/runs/{rid}/resume")).status_code, 409)
+            self.assertEqual((await manager.lookup(rid))["seq"], event["seq"])
+
+    async def test_expired_sources_are_terminal(self):
+        kb = AsyncMock(
+            return_value=dict(
+                kb_results=[dict(id="doc", collection="docs", text="example", doc_id="old")]
+            )
+        )
+        self.req.question = "只查知识库，如何绑定事件？"
+        with (
+            patch.dict(TOOL_EXECUTORS, kb_search=kb),
+            patch("app.agent.loop.get_llm_client", return_value=Script()),
+        ):
+            r = await self.client.post("/api/chat", json=self.req.model_dump())
+            self.assertIn("sources", [e["type"] for e in parse(r)])
+            rid = r.headers["X-Run-ID"]
+            url = f"/api/runs/{rid}/resume"
+            settings.manifest_file.write_text("{invalid")
+            r = await self.client.post(url)
+            self.assertEqual(parse(r)[-1]["code"], "publication_unavailable")
+            self.assertTrue(parse(r)[-1]["resumable"])
+            settings.manifest_file.write_text("{}")
+            r = await self.client.post(url)
+            self.assertEqual(parse(r)[-1]["code"], "document_expired")
+            self.assertFalse(parse(r)[-1]["resumable"])
+            self.assertEqual((await self.client.post(url)).status_code, 409)
+
+    async def test_incomplete_graph_reports_a_recoverable_business_error(self):
+        async def incomplete(*args, **kwargs):
+            yield "values", {"answer": "uncommitted"}
+
+        with patch("app.agent.loop.build_graph") as graph:
+            graph.return_value.astream = incomplete
+            response = await self.client.post("/api/chat", json=self.req.model_dump())
+        error = parse(response)[-1]
+        self.assertEqual(error["code"], "graph_incomplete")
+        self.assertTrue(error["resumable"])
+        self.assertNotIn("uncommitted", response.text)
+
+    async def test_resume_checks_reranker_and_pool(self):
+        with patch("app.agent.loop.get_llm_client", return_value=Script()):
+            r = await self.client.post("/api/chat", json=self.req.model_dump())
+        rid = r.headers["X-Run-ID"]
+        for key, value in [
+            ("rerank_model", "changed"),
+            ("retrieval_candidate_k", 71),
+            ("rerank_min_gap", 0.37),
+            ("rerank_max_length", 246),
+        ]:
+            with self.subTest(key=key), patch.object(settings, key, value):
+                r = await self.client.post(f"/api/runs/{rid}/resume")
+                self.assertEqual(r.status_code, 409)
+        config = settings.execution_config()
+        with patch.object(settings, "llm_api_key", "rotated"):
+            self.assertEqual(config, settings.execution_config())
+
+    async def test_summary_coalesces_turns_and_rechecks_cursor(self):
+        entered, release = asyncio.Event(), asyncio.Event()
+        requests = []
+
+        async def slow(history, summary):
+            requests.append(history[0]["content"])
+            entered.set()
+            await release.wait()
+            return "updated"
+
+        async def add(question):
+            rows = [dict(role="user", content=question), dict(role="assistant", content="ok")]
+            async with self.mem.engine.begin() as c:
+                await self.mem.append_rows(c, self.sid, rows, rows)
+
+        with (
+            patch.object(settings, "memory_turns", 1),
+            patch.object(self.mem, "_compress_llm", slow),
+        ):
+            await add("first")
+            manager.schedule_summary(self.sid)
+            await asyncio.wait_for(entered.wait(), 5)
+            task = manager.summaries[self.sid]
+            await add("second")
+            manager.schedule_summary(self.sid)
+            manager.schedule_summary(self.sid)
+            self.assertIs(task, manager.summaries[self.sid])
+            release.set()
+            await asyncio.wait_for(task, 5)
+        self.assertEqual(requests, ["legacy", "first"])
+        self.assertNotIn(self.sid, manager.summaries)
+
+    async def test_replay_compacts_only_adjacent_plain_deltas(self):
+        async def stream(req, run):
+            run.last = float("inf")  # Keep this batch together on slow CI machines.
+            for kind, value in [
+                ("token", "a"),
+                ("token", "b"),
+                ("vision_token", "c"),
+                ("vision_token", "d"),
+                ("token", "e"),
+            ]:
+                yield dict(type=kind, content=value)
+            run.turn = ([dict(role="assistant", content="abe")],) * 2
+            yield dict(type="done")
+
+        response = await manager.start(self.req, stream)
+        rid = response.headers["X-Run-ID"]
+        frames = [line async for line in response.body_iterator]
+        await manager.join_terminal(self.sid)
+        replay = await self.client.get(f"/api/runs/{rid}/events")
+        self.assertEqual(replay.text, "".join(frames))
+        self.assertEqual([e["seq"] for e in parse(replay)], [1, 2, 3, 4, 5])
+        self.assertEqual([e["content"] for e in parse(replay)[1:-1]], ["ab", "cd", "e"])
+        rest = await self.client.get(f"/api/runs/{rid}/events?after=2")
+        self.assertEqual(parse(rest), parse(replay)[2:])
+
+    async def test_legacy_purge_is_opt_in_and_scoped(self):
+        directory = settings.sessions_dir / self.sid
+        extra = directory / "other.md"
+        extra.write_text("untouched")
+        with patch.object(settings, "purge_legacy_files", False):
+            await manager.delete(self.sid)
+        self.assertTrue((directory / "messages.jsonl").exists())
+        with patch.object(settings, "purge_legacy_files", True):
+            await manager.delete(self.sid)
+        self.assertFalse((directory / "messages.jsonl").exists())
+        self.assertEqual(extra.read_text(), "untouched")
+
+    async def test_case_scope_before_recent_limit(self):
+        from app.services.cases import recall
+        from app.services.database import cases
+
+        rows = [
+            dict(
+                rid=uuid.uuid4().hex,
+                sid=self.sid,
+                problem="Button issue",
+                solution="done",
+                scope=json.dumps({"platform": "ios" if i == 0 else "android"}),
+                updated=i,
+            )
+            for i in range(501)
+        ]
+        async with self.mem.engine.begin() as c:
+            await c.execute(cases.insert(), rows)
+        hits = await recall("Button issue", {"platform": "ios"}, 3, set())
+        self.assertEqual([hit["id"] for hit in hits], [rows[0]["rid"]])
+
+    async def test_long_graph_path(self):
+        rid = uuid.uuid4().hex
+        path = "segment/" * 32
+        async with self.mem.engine.begin() as c:
+            await c.execute(
+                graph_writes.insert().values(
+                    rid=rid,
+                    cid="c",
+                    task="t",
+                    idx=1,
+                    path=path,
+                )
+            )
+            self.assertEqual(
+                await c.scalar(select(graph_writes.c.path).where(graph_writes.c.rid == rid)), path
+            )
+            await c.execute(graph_writes.delete().where(graph_writes.c.rid == rid))
+
     async def test_explicit_recall(self):
         other = uuid.uuid4().hex
         self.addAsyncCleanup(self.mem.delete_session, other)
@@ -323,7 +585,10 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                         break
                     await asyncio.sleep(0.02)
             await manager.close()
-            self.assertEqual((await manager.lookup(rid))["status"], "interrupted")
+            interrupted = await manager.lookup(rid)
+            self.assertEqual(interrupted["status"], "interrupted")
+            replay = await self.client.get(f"/api/runs/{rid}/events?after={interrupted['seq']}")
+            self.assertEqual(replay.text, "")
             await self.mem.engine.dispose()
             await self.mem.open()
             resumed = await self.client.post(f"/api/runs/{rid}/resume")
@@ -383,6 +648,8 @@ class Storage(unittest.IsolatedAsyncioTestCase):
             r = await self.client.post(f"/api/runs/{rid}/resume")
             self.assertEqual(parse(r)[-1]["code"], "budget_exceeded")
             self.assertFalse(any(e["type"] == "token" for e in parse(r)))
+            self.assertFalse(parse(r)[-1]["resumable"])
+            self.assertEqual((await self.client.post(f"/api/runs/{rid}/resume")).status_code, 409)
 
     async def test_vision_resume(self):
         seen = []
@@ -622,7 +889,10 @@ class Storage(unittest.IsolatedAsyncioTestCase):
                 rid = response.headers["X-Run-ID"]
                 await asyncio.wait_for(entered.wait(), 5)
                 await manager.close()
-                self.assertEqual((await manager.lookup(rid))["status"], "interrupted")
+                interrupted = await manager.lookup(rid)
+            self.assertEqual(interrupted["status"], "interrupted")
+            replay = await self.client.get(f"/api/runs/{rid}/events?after={interrupted['seq']}")
+            self.assertEqual(replay.text, "")
             await self.mem.engine.dispose()
             await self.mem.open()
             with patch("app.agent.loop.get_llm_client", return_value=Script(BAD, CLAIM, GOOD)):
@@ -695,8 +965,9 @@ class Storage(unittest.IsolatedAsyncioTestCase):
         unblock, filled = asyncio.Event(), asyncio.Event()
 
         async def mock(req, run):
+            # Keep distinct event metadata to force backfill beyond the live tail.
             for n in range(152):
-                yield dict(type="token", content=str(n))
+                yield dict(type="token", content=str(n), part=n)
             yield dict(type="guard", message="flushed")
             filled.set()
             await unblock.wait()

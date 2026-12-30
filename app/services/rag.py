@@ -24,6 +24,8 @@ from app.services.splitter import split_text
 
 
 class RAGService:
+    index_available = True
+
     # ---------- 入库 ----------
     def ingest_file(self, file_path: Path, source: str, doc_id: str) -> Dict[str, Any]:
         """解析 + 切片 + 向量化 + 写库。
@@ -46,6 +48,8 @@ class RAGService:
         # 检索管线（稠密 + 稀疏融合 + 重排）是 CPU 密集的同步操作，
         # 放到线程池避免阻塞事件循环。内部细节收口在 services/retrieval，
         # 本服务只负责"调用 + 线程池"这一层。
+        if not self.index_available:
+            raise RuntimeError("知识库尚未完成同步")
         if settings.retrieval_mode == "bm25":
             if scope:
                 return []

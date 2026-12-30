@@ -96,7 +96,9 @@ def calibrate(l4, faq):
     retriever = get_retriever()
 
     def search(q):
-        return retriever.retrieve(q, 4, collections=("faq",), mode="dense", use_rerank=False)
+        return retriever.retrieve(
+            q, 4, collections=("faq",), mode="dense", use_rerank=False, strict=True
+        )
 
     if get_vector_store().faq_ids() != {r.faq_id for r in faq}:
         raise ValueError("FAQ 索引与题库不一致")

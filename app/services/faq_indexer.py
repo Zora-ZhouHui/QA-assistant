@@ -26,6 +26,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.config import settings
+from app.services.json_file import write_json
 from app.core.embeddings import get_embedder
 from app.core.vectorstore import get_vector_store
 from app.services.embedding_snapshot import get_snapshot
@@ -49,16 +50,7 @@ class FaqManifest:
             self._entries = json.loads(path.read_text(encoding="utf-8"))
 
     def _save(self) -> None:
-        import json
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(self._entries, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-        tmp.replace(self.path)
+        write_json(self.path, self._entries)
 
     def get(self, faq_id: str) -> Optional[Dict[str, Any]]:
         return self._entries.get(faq_id)
@@ -71,8 +63,8 @@ class FaqManifest:
         if persist:
             self._save()
 
-    def remove(self, faq_id: str) -> None:
-        if self._entries.pop(faq_id, None) is not None:
+    def remove(self, faq_id: str, *, persist=True) -> None:
+        if self._entries.pop(faq_id, None) is not None and persist:
             self._save()
 
     def all_ids(self) -> List[str]:
@@ -112,8 +104,7 @@ def sync_faq() -> Dict[str, int]:
 
     # 2. 向量库被清空过（例如手动删除了 data/chroma/）：清单失效，全部重建
     stored_ids = store.faq_ids()
-    force_rebuild = not stored_ids
-    if force_rebuild and manifest.all_ids():
+    if not stored_ids and manifest.all_ids():
         logger.info("检测到 faq collection 为空，将全部 FAQ 重新入库")
 
     indexed = updated = skipped = removed = failed = 0
@@ -169,16 +160,21 @@ def sync_faq() -> Dict[str, int]:
             continue
         # 4. 源内清理：只删"属于本成功源、但本轮题目表里已不存在"的题。
         #    失败源 / 已从注册表移除的源不在此处理，其向量保留。
+        removed_before = removed
         for faq_id, entry in manifest.items():
             if FaqManifest.entry_source(entry) != source_name:
                 continue
             if faq_id in current_ids:
                 continue
             store.delete_faq(faq_id)
-            get_snapshot().remove_faq(faq_id)
-            manifest.remove(faq_id)
+            snapshot.remove_faq(faq_id, persist=False)
+            manifest.remove(faq_id, persist=False)
             removed += 1
             logger.info("[移除][%s] %s（源中已删除）", source_name, faq_id)
+
+        if removed > removed_before:
+            snapshot.save()
+            manifest._save()
 
     logger.info(
         "FAQ 同步完成：新增 %d，更新 %d，跳过（未变化）%d，移除 %d，失败 %d",

@@ -317,6 +317,17 @@ class Verification(unittest.IsolatedAsyncioTestCase):
             events = await self.run_case(response)
             self.assertEqual(events[-2]["stop"], "check_failed")
 
+    async def test_verification_timeout_is_independent_of_tool_timeout(self):
+        with (
+            patch.multiple(settings, tool_timeout_seconds=5, verification_timeout_seconds=30),
+            patch("app.agent.flow.asyncio") as clock,
+        ):
+            clock.wait_for = AsyncMock(wraps=asyncio.wait_for)
+            events = await self.run_case(ENOUGH, CLAIM, GOOD)
+            self.assertEqual([call.args[1] for call in clock.wait_for.await_args_list], [30, 30])
+        self.assertEqual(tokens(events), CLAIM)
+        self.assertEqual(events[-2]["verification"], "passed")
+
     async def test_timeout_does_not_release_draft(self):
         with patch("app.agent.flow.verify_claims", side_effect=asyncio.TimeoutError):
             events = await self.run_case(ENOUGH, WRONG)

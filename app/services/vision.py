@@ -78,7 +78,7 @@ class VisionParser:
         async for chunk in parser.stream_parse(images, scene, note=""):
             # chunk 是解析文本的一个片段（逐 token/段 yield）
             ...
-        # 解析完可通过 VisionParser.join() 拿全文，或直接拼接 yield 的片段
+        # 按顺序拼接 yield 的片段即可获取全文
     """
 
     def __init__(self):

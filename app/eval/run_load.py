@@ -97,11 +97,13 @@ async def main(out):
                     await task
                     raise RuntimeError("startup failed")
                 await asyncio.sleep(0.05)
+            await app.state.index_task
             async with httpx.AsyncClient(
                 base_url="http://127.0.0.1:" + str(sock.getsockname()[1]),
                 timeout=30,
                 trust_env=False,
             ) as c:
+                (await c.get("/health/ready")).raise_for_status()
                 rows = [await wave(c, n) for n in [1, 5, 10, 20, 50]]
         finally:
             server.should_exit = True

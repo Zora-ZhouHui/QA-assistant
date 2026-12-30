@@ -30,6 +30,18 @@ from app.services.memory import get_memory_service
 from app.services.publication import still_published
 
 
+class DocumentExpired(RuntimeError):
+    """检查点引用的资料已失效。"""
+
+
+class PublicationUnavailable(RuntimeError):
+    """恢复时无法读取文档清单。"""
+
+
+class GraphIncomplete(RuntimeError):
+    """执行流结束时未获得终态。"""
+
+
 @lru_cache(maxsize=2)
 def build_graph(engine=None):
     g = StateGraph(Turn, context_schema=Services)
@@ -89,7 +101,6 @@ class AgentService:
         memory: SessionMemory | None = None,
         web_search_enabled: bool = False,
         session_id: str | None = None,
-        user_instruction: str | None = None,
         top_k: int | None = None,
         run=None,
         images: list[str] | None = None,
@@ -113,7 +124,7 @@ class AgentService:
             scene=scene if images else "",
             question=question,
             web=web_search_enabled,
-            instruction=question if user_instruction is None else user_instruction,
+            instruction=question,
         )
         vision_sent = False
         final = None
@@ -122,8 +133,12 @@ class AgentService:
         if run and run.resuming:
             previous = await graph.aget_state(config)
             if previous.values:
-                if not still_published(previous.values.get("agent", {}).get("documents", [])):
-                    raise RuntimeError("文档已失效，请重新提问")
+                try:
+                    current = still_published(previous.values.get("agent", {}).get("documents", []))
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    raise PublicationUnavailable("文档清单不可用") from exc
+                if not current:
+                    raise DocumentExpired("文档已失效，请重新提问")
                 initial = None
                 if previous.values.get("vision"):
                     vision_sent = True
@@ -154,7 +169,7 @@ class AgentService:
                     if data.get("check") or data.get("direct_done"):
                         final = data
             if not final:
-                raise RuntimeError("执行图未到达终态")
+                raise GraphIncomplete("执行图未到达终态")
             if final.get("fallback") and not final.get("strict"):
                 yield dict(type="token", content=final["fallback"])
         if run:

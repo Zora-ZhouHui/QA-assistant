@@ -13,6 +13,8 @@ from sqlalchemy import (
     Table,
     Text,
     event,
+    insert,
+    select,
     update,
 )
 from sqlalchemy.dialects.mysql import LONGTEXT
@@ -124,8 +126,70 @@ def engine_for(url):
     return engine
 
 
+def resume_block(row, config):
+    from app.core.budget import unconfirmed_usage
+
+    try:
+        state = json.loads(row["checkpoint"] or "{}")
+    except ValueError:
+        return "任务检查点已损坏，请重新提问"
+    if not isinstance(state, dict) or not isinstance(state.get("budget", {}), dict):
+        return "任务检查点已损坏，请重新提问"
+    if state.get("config") != config:
+        return "执行图版本或配置变化，请重新提问"
+    if reason := unconfirmed_usage(state.get("budget", {})):
+        return f"{reason}，无法继续使用本次预算，请重新提问"
+    if row["created"] is None:
+        return "缺少任务创建时间，无法确定会话顺序，请重新提问"
+    return None
+
+
 async def initialize(engine):
+    from app.config import settings
+
     async with engine.begin() as c:
         await c.run_sync(metadata.create_all)
-        # This application owns the database exclusively for one worker.
-        await c.execute(update(runs).where(runs.c.status == "running").values(status="interrupted"))
+        # The single worker holds the startup lock. Backfill older interrupted runs
+        # which had no durable terminal event, too. A second startup is a no-op.
+        last_error = (
+            select(events.c.seq)
+            .where(events.c.rid == runs.c.rid, events.c.seq == runs.c.seq, events.c.kind == "error")
+            .exists()
+        )
+        pending = select(
+            runs.c.rid,
+            runs.c.sid,
+            runs.c.seq,
+            runs.c.created,
+            runs.c.checkpoint,
+            runs.c.input_json.is_not(None).label("has_input"),
+        ).where((runs.c.status == "running") | ((runs.c.status == "interrupted") & ~last_error))
+        config = settings.execution_config()
+        for row in await c.execute(pending):
+            seq = row.seq + 1
+            reason = (
+                resume_block(row._mapping, config)
+                if row.has_input
+                else "未保留任务输入，请重新提问"
+            )
+            payload = dict(
+                type="error",
+                code="interrupted",
+                run_id=row.rid,
+                seq=seq,
+                resumable=not reason,
+                message="服务重启，任务已中断。" + (reason or "可尝试恢复"),
+            )
+            await c.execute(
+                insert(events).values(
+                    rid=row.rid,
+                    sid=row.sid,
+                    seq=seq,
+                    kind="error",
+                    stamp=stamp(),
+                    payload=dump(payload),
+                )
+            )
+            await c.execute(
+                update(runs).where(runs.c.rid == row.rid).values(status="interrupted", seq=seq)
+            )

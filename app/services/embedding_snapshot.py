@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from app.config import settings
+from app.services.json_file import write_json
 
 logger = logging.getLogger("embedding_snapshot")
 
@@ -47,14 +48,7 @@ class EmbeddingSnapshot:
         }
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.path.with_suffix(".tmp")
-        tmp.write_text(
-            json.dumps(self._serialize(), ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-
-        tmp.replace(self.path)
+        write_json(self.path, self._serialize())
 
     # ---------- docs ----------
     def replace_doc(

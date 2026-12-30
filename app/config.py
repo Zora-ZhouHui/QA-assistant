@@ -1,5 +1,6 @@
 """全局配置：从环境变量 / .env 文件读取，所有可调参数集中在这里。"""
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Dict, Literal
@@ -13,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 class Settings(BaseSettings):
     faq_batch_size: PositiveInt = 64
     document_channel: str = "stable"
+    purge_legacy_files: bool = False
     retention_days: int = Field(0, ge=0, le=36500)
     redact_sensitive: bool = False
     retain_images: bool = True
@@ -110,6 +112,8 @@ class Settings(BaseSettings):
     evidence_check: bool = True
     max_tool_calls: int = 6
     tool_timeout_seconds: float = 20
+    verification_timeout_seconds: float = Field(60, gt=0, allow_inf_nan=False)
+    sparse_retry_seconds: float = Field(60, gt=0, allow_inf_nan=False)
     retrieval_candidate_k: int = 20  # 每路召回候选数（融合后的候选池大小）
 
     # 在线重排先判断置信度并限制候选数量，模型不可用时保留初排。
@@ -141,6 +145,34 @@ class Settings(BaseSettings):
 
     # FAQ 多数据源注册表：要增减 / 启停题库网站，直接编辑这个 JSON
     faq_sources_file: Path = PROJECT_ROOT / "faq_sources.json"
+
+    def execution_config(self) -> dict:
+        """默认覆盖新增策略参数。密钥轮换、路径及运维参数不使旧任务失效。"""
+        policy = self.model_dump(
+            mode="json",
+            exclude={
+                "llm_api_key",
+                "vision_api_key",
+                "tavily_api_key",
+                "database_url",
+                "mysql_public_key",
+                "data_dir",
+                "faq_sources_file",
+                "hf_endpoint",
+                "retention_days",
+                "purge_legacy_files",
+                "faq_batch_size",
+                "max_runs",
+                "llm_limit",
+                "vision_limit",
+                "search_limit",
+                "retrieval_limit",
+                "rerank_limit",
+                "sparse_retry_seconds",
+            },
+        )
+        encoded = json.dumps(policy, sort_keys=True, separators=(",", ":")).encode()
+        return {"version": "langgraph-v6-recovery", "digest": hashlib.sha256(encoded).hexdigest()}
 
     @property
     def price_map(self) -> Dict[str, Dict[str, float]]:

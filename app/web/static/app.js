@@ -2,6 +2,8 @@
 const messagesEl = document.getElementById('messages');
 const inputEl = document.getElementById('questionInput');
 const sendBtn = document.getElementById('sendBtn');
+const indexStatus = document.getElementById('indexStatus');
+let syncing = true;
 const sessionListEl = document.getElementById('sessionList');
 const newSessionBtn = document.getElementById('newSessionBtn');
 const verifyCheck = document.getElementById("verifyCheck");
@@ -95,11 +97,12 @@ function refreshSceneConfirm() {
   const compare = selectedScene === 'design_compare';
   const n = pendingImages.length;
   const limit = 8;
-  sceneConfirmBtn.disabled = !selectedScene || !n || n > limit || (compare && n < 2);
+  sceneConfirmBtn.disabled = syncing || !selectedScene || !n || n > limit || (compare && n < 2);
   sceneImageHintEl.hidden = false;
   sceneAddImageBtn.hidden = n >= limit;
   swapImages.hidden = !compare || n !== 2;
-  sceneImageHintTextEl.textContent = n > limit ? `请移除多余图片（${n}/${limit}）`
+  sceneImageHintTextEl.textContent = syncing ? indexStatus.textContent
+    : n > limit ? `请移除多余图片（${n}/${limit}）`
     : compare ? '以图 1 为基准，请上传 2–8 张图。' : `已选 ${n} 张，最多 8 张`;
   const list = document.getElementById('sceneImages');
   list.replaceChildren();
@@ -620,17 +623,18 @@ function logUsage(usage, cost, budget) {
   logListEl.scrollTop = logListEl.scrollHeight;
 }
 
+function stopSpin(el, state) {
+  if (!el) return;
+  el.classList.remove('running');
+  el.classList.add(state);
+  const node = el.querySelector('.log-node');
+  if (node) node.classList.remove('spin');
+}
+
 // 流结束（done / 出错 / 请求中断）时兜底收尾：把仍在"进行中"的步骤停表，避免
 // 最后一个节点（典型为末次生成调用的"模型 · 推理中"）永远停留在转圈态。
 // 末尾再扫一遍 DOM，任何遗漏的 running 步骤一律停表，保证结束时无节点转圈。
 function finalizeRunningSteps() {
-  const stopSpin = (el, state) => {
-    if (!el) return;
-    el.classList.remove('running');
-    el.classList.add(state);
-    const node = el.querySelector('.log-node');
-    if (node) node.classList.remove('spin');
-  };
   if (visionStep) {
     stopSpin(visionStep.el, 'ok');
     const action = visionStep.el.querySelector('.log-action');
@@ -1078,6 +1082,13 @@ function renderTrace(events) {
     } else if (evt.type === 'sources' || evt.type === 'web_sources') {
       fillToolDone(toolEl, evt.type === 'web_sources' ? 'web' : 'kb', evt.documents || []);
       toolEl = null;
+    } else if (evt.type === 'error') {
+      if (modelEl) relabelModel(`第 ${modelCall} 次调用 · 中断`);
+      for (const step of [toolEl, visionEl]) {
+        if (step) stopSpin(step, 'fail');
+      }
+      toolEl = visionEl = null;
+      logError(evt.message || '任务中断');
     } else if (evt.type === 'search_failed') {
       fillToolFailed(toolEl, evt.message || '检索失败');
       toolEl = null;
@@ -1140,7 +1151,7 @@ function fillToolFailed(step, message) {
 function renderChatWelcome() {
   messagesEl.innerHTML = '';
   resetLog();
-  addMessage('bot', '你好！知识文件已在服务启动时自动入库，直接基于你的资料提问即可。');
+  addMessage('bot', '你好！可以直接提问，也可以上传截图。');
 }
 
 // ---------- 问答（SSE 流式） ----------
@@ -1201,7 +1212,7 @@ function caseButton(body, sid, run, question, saved = false, reported = false) {
 }
 
 async function sendQuestion(scene) {
-  if (liveStreaming) return;
+  if (syncing || liveStreaming) return;
   const sid = currentSessionId;
   let question = inputEl.value.trim();
   const images = pendingImages.slice();
@@ -1401,6 +1412,7 @@ async function sendQuestion(scene) {
 // ---------- 事件绑定 ----------
 // 待发图片存在 → 先弹场景选择（选定后由弹窗发起）；否则走原文字问答入口
 function handleSend() {
+  if (syncing) return;
   if (pendingImages.length) {
     openSceneModal();
     return;
@@ -1455,10 +1467,28 @@ newSessionBtn.onclick = createSession;
 async function init() {
   let selected = false;
   webSearchCheck.addEventListener('change', () => { selected = true; }, {once:true});
-  fetch('/health/ready').then(r => r.json()).then(status => {
-    webSearchCheck.disabled = status.web_search_allowed === false;
-    if (!selected || webSearchCheck.disabled) webSearchCheck.checked = status.web_search_default === true;
-  }).catch(() => {});
+  async function checkIndex() {
+    try {
+      const response = await fetch('/health/ready', {cache: 'no-store', signal: AbortSignal.timeout(5000)});
+      const status = await response.json();
+      webSearchCheck.disabled = status.web_search_allowed === false;
+      if (!selected || webSearchCheck.disabled) webSearchCheck.checked = status.web_search_default === true;
+      syncing = status.phase === 'building';
+      indexStatus.textContent = {
+        building: '知识库正在同步，完成后即可发送。你可以先输入问题或查看历史记录。',
+        degraded: '部分知识库索引不可用，检索结果可能不完整。',
+        failed: '知识库同步失败，暂时只能回答无需本地检索的问题。',
+      }[status.phase] || '';
+    } catch {
+      // Some gateways expose only /api. The chat endpoint also checks readiness.
+      syncing = false;
+      indexStatus.textContent = '暂时无法获取知识库状态，可以尝试发送问题。';
+    }
+    indexStatus.hidden = !indexStatus.textContent;
+    sendBtn.disabled = syncing || liveStreaming;
+    if (!sceneModalEl.hidden) refreshSceneConfirm();
+    if (syncing) setTimeout(checkIndex, 2000);
+  }
   // 若无 session_id，先创建一个
   if (!currentSessionId) {
     const res = await fetch('/api/sessions', { method: 'POST' });
@@ -1466,6 +1496,7 @@ async function init() {
     currentSessionId = data.session_id;
     localStorage.setItem('session_id', currentSessionId);
   }
+  checkIndex();
   renderChatWelcome();
   await loadSessions();
 }

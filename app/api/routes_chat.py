@@ -27,14 +27,16 @@ import json
 from contextlib import aclosing
 from typing import List
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from PIL import Image
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
 from app.agent import get_agent_service
+from app.agent.loop import DocumentExpired, GraphIncomplete, PublicationUnavailable
 from app.agent.visual import VisionError
 from app.config import settings
+from app.core.budget import BudgetExceeded
 from app.services.scope import Scope
 from app.core.llm import MissingAPIKey
 from app.core.usage import compute_cost
@@ -96,7 +98,13 @@ def validate_image(image):
         raise HTTPException(422, "图片格式或编码非法")
 
 
-@router.post("/chat")
+async def ensure_synced(request: Request):
+    task = getattr(request.app.state, "index_task", None)
+    if task and not task.done():
+        raise HTTPException(503, "知识库正在同步，请稍后重试", headers={"Retry-After": "2"})
+
+
+@router.post("/chat", dependencies=[Depends(ensure_synced)])
 async def chat(req: ChatRequest):
     if not req.images and not req.question.strip():
         raise HTTPException(422, "请输入问题或上传截图")
@@ -132,11 +140,11 @@ async def cancel(rid: str):
     return await manager.cancel(rid)
 
 
-@router.post("/runs/{rid}/resume")
+@router.post("/runs/{rid}/resume", dependencies=[Depends(ensure_synced)])
 async def resume(rid: str):
     row = await manager.lookup(rid)
     if not row["input_json"]:
-        raise HTTPException(409, "任务已终止")
+        raise HTTPException(409, "任务已终止，无法恢复，请重新提问")
     req = ChatRequest(**json.loads(row["input_json"]), request_id=row["request_id"])
     return await manager.start(req, generate, resume=True)
 
@@ -188,6 +196,27 @@ async def generate(req, run):
                     if kind == "token":
                         full_answer.append(event["content"])
                     yield event
+    except BudgetExceeded:
+        # Manager 统一记录预算、终态和不可重试原因。
+        raise
+    except DocumentExpired:
+        yield dict(
+            type="error",
+            code="document_expired",
+            resumable=False,
+            message="引用的文档已失效，请重新提问",
+        )
+        return
+    except PublicationUnavailable:
+        yield dict(
+            type="error",
+            code="publication_unavailable",
+            message="文档清单不可用，请在修复索引后恢复",
+        )
+        return
+    except GraphIncomplete:
+        yield dict(type="error", code="graph_incomplete", message="执行图未到达终态，可尝试恢复")
+        return
     except VisionError as exc:
         if exc.__cause__:
             yield _model_error(exc.__cause__, "图片解析")

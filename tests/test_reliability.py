@@ -317,6 +317,7 @@ class Flows(unittest.IsolatedAsyncioTestCase):
                     transport=httpx.ASGITransport(app=app), base_url="http://test"
                 ) as client,
             ):
+                await app.state.index_task
                 row = await evaluate(client, record, "你好")
                 self.assertEqual(row["error"], "missing_api_key")
 
@@ -343,6 +344,7 @@ class Flows(unittest.IsolatedAsyncioTestCase):
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url="http://test"
                 ) as client:
+                    await app.state.index_task
                     self.assertEqual((await client.get("/health/ready")).json()["faq_count"], 1293)
                     self.assertFalse(faq_index().search("zzznomatchingword？", 4))
                     with patch(

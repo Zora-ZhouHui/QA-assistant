@@ -79,7 +79,13 @@ def build_retrieve_fn(
 
     def fn(query: str) -> List[str]:
         items = retriever.retrieve(
-            query, top_k, collections=("faq",), mode="hybrid" if use_rerank else pipeline, use_rerank=use_rerank
+            query,
+            top_k,
+            collections=("faq",),
+            mode="hybrid" if use_rerank else pipeline,
+            use_rerank=use_rerank,
+            strict=True,
+            full_rerank=use_rerank,
         )
         if use_rerank and any("rerank_score" not in it for it in items):
             raise RuntimeError("重排不可用，拒绝将降级结果写为重排实验")

@@ -29,7 +29,7 @@
         <div class="msg bot">
           <div class="avatar">✦</div>
           <div class="msg-body">
-            <div class="answer-text">你好！知识文件已在服务启动时自动入库，直接基于你的资料提问即可。</div>
+            <div class="answer-text">你好！可以直接提问，也可以上传截图。</div>
           </div>
         </div>
       </div>
@@ -50,8 +50,9 @@
             <span>联网</span>
           </label>
           <button id="stopBtn" type="button" hidden>停止回答</button>
-          <button id="sendBtn" class="primary">发送</button>
+          <button id="sendBtn" class="primary" disabled>发送</button>
         </div>
+        <div id="indexStatus" class="hint" role="status">正在检查知识库状态…</div>
       </div>
     </main>
 

@@ -3,12 +3,12 @@
 启动方式（在项目根目录）：
   1. cp .env.example .env  并填入 LLM_API_KEY
   2. pip install -r requirements.txt
-  3. 把 HTML / TXT / Markdown 等知识文件放进 data/ 目录
+  3. 把 HTML / TXT / Markdown 等知识文件放进 data/knowledge/ 或 data/d2l/ 目录
   4. uvicorn app.main:app --reload
   5. 浏览器打开 http://127.0.0.1:8000
 
 服务启动时会自动扫描 data/ 目录，把知识文件解析、切片、向量化后写入 Chroma，
-启动完成即可直接提问（见 app/services/indexer.py）。
+可通过 /health/ready 查看同步进度（见 app/services/indexer.py）。
 """
 
 import asyncio
@@ -29,6 +29,7 @@ from app.core.embeddings import embedding_model_changed, stamp_embedding_model
 from app.core.vectorstore import get_vector_store
 from app.services.faq_indexer import sync_faq
 from app.services.indexer import sync_index
+from app.services.rag import get_rag_service
 from app.services.retrieval import build_sparse_index
 from app.services.retrieval.faq_bm25 import faq_index
 
@@ -84,18 +85,9 @@ async def lifespan(app: FastAPI):
 
 @asynccontextmanager
 async def index_lifespan(app: FastAPI):
-    # 启动顺序：
-    #   0) 换过 embedding 模型 → 旧向量维度/语义空间已变，先整库清空，强制全量重建
-    #   1) 爬取 D2L 文档站 → 落盘 md 到 data/d2l/（仅本地存在数据管线时执行）
-    #   2) 扫描 data/ 同步文档知识库（含刚爬取的 D2L md）
-    #   3) 抓取 FAQ 题库同步到 faq collection
-    #   4) 预热 BM25 稀疏索引（混合检索用；依赖缺失/失败自动降级为纯稠密）
-    #   5) 记录当前 embedding 模型名，供下次启动做变更检测
-    # 都是 CPU/IO 密集的同步流程，放线程池避免阻塞事件循环。
-    # crawl_all_pages 来自被 gitignore 的数据管线；目录缺失时为 None，
-    # 必须跳过——直接传 None 给 run_in_threadpool 会抛 TypeError 阻断启动。
     app.state.index = dict(
         ready=False,
+        phase="building",
         mode=settings.retrieval_mode,
         web_search_default=settings.web_search_allowed and settings.web_search_default,
         web_search_allowed=settings.web_search_allowed,
@@ -114,17 +106,40 @@ async def index_lifespan(app: FastAPI):
         max_rounds=settings.search_max_rounds,
         max_calls=settings.max_tool_calls,
     )
+    # Database initialization and the worker lock remain mandatory. The index
+    # can take minutes to build, so expose health and history during that time.
+    rag = get_rag_service()
+    rag.index_available = False
+    task = app.state.index_task = asyncio.create_task(prepare_index(app))
+    try:
+        yield
+    finally:
+        # Don't release the file lock while a worker thread is publishing data.
+        await task
+        rag.index_available = True
+        del app.state.index_task
+
+
+async def prepare_index(app: FastAPI):
+    status = app.state.index
+    try:
+        await sync_knowledge(status)
+    except Exception:
+        logger.exception("知识库启动同步失败")
+        status.update(ready=False, phase="failed", failures=1)
+    else:
+        status["phase"] = "ready" if status["ready"] else "degraded"
+        get_rag_service().index_available = True
+
+
+async def sync_knowledge(status):
     question_index.cache_clear()
     if settings.agent_policy:
         await run_in_threadpool(question_index, settings.faqs_file)
     if settings.retrieval_mode == "bm25":
         faq_index.cache_clear()
-        try:
-            index = await run_in_threadpool(faq_index)
-            app.state.index.update(ready=True, faq_count=len(index.records))
-        except (ValueError, RuntimeError):
-            logger.exception("FAQ 关键词索引不可用")
-        yield
+        index = await run_in_threadpool(faq_index)
+        status.update(ready=True, faq_count=len(index.records))
         return
     if embedding_model_changed():
         logger.info(
@@ -144,7 +159,7 @@ async def index_lifespan(app: FastAPI):
     if settings.retrieval_mode in {"rrf", "hybrid"} and not sparse:
         failures += 1
     expected = faq["indexed"] + faq["updated"] + faq["skipped"]
-    app.state.index.update(
+    status.update(
         ready=not failures and count >= expected and count + chunks > 0,
         faq_count=count,
         chunks=chunks,
@@ -152,9 +167,8 @@ async def index_lifespan(app: FastAPI):
     )
     if calibrated_backend():
         index = question_index(settings.faqs_file)
-        index.faq_only = app.state.index["ready"] and not chunks and count == expected
-        app.state.index["route_min_overlap"] = settings.route_min_overlap if index.faq_only else 0
-    yield
+        index.faq_only = status["ready"] and not chunks and count == expected
+        status["route_min_overlap"] = settings.route_min_overlap if index.faq_only else 0
 
 
 app = FastAPI(title="Roma 智能助手", lifespan=lifespan)

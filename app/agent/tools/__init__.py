@@ -1,6 +1,6 @@
 """Agent 工具注册表。
 
-新增工具三步：写执行函数 + 写 schema + 在下面两处注册。
+新增工具时注册执行函数和 schema，并在 dispatch.START_EVENTS 声明开始事件。
 执行函数统一签名：async (arguments_json: str) -> {"output"?: str, "web_results"?: list, "kb_results"?: list}
 """
 from typing import Any, Awaitable, Callable, Dict, List

@@ -13,6 +13,18 @@ from app.services.retrieval.admission import classify, codes, eligible
 from app.agent.state import AgentState, tool_query
 from app.config import settings
 
+# Preserve the most conservative band regardless of subquery order. Only probe
+# results and medium matches require assessment outside strict mode.
+BAND_PRIORITY = {
+    "": 0,
+    "empty": 1,
+    "low": 2,
+    "high": 3,
+    "uncalibrated": 4,
+    "uncalibrated_probe": 5,
+    "medium": 6,
+}
+
 START_EVENTS = {
     "kb_search": "kb_searching",
     "web_search": "searching",
@@ -141,7 +153,7 @@ async def merge(s: Turn, runtime: Runtime[Services]):
             band = decision["band"]
             if s["probe"] and band == "uncalibrated":
                 band = "uncalibrated_probe"
-            if confidence not in {"medium", "uncalibrated_probe"}:
+            if BAND_PRIORITY[band] > BAND_PRIORITY[confidence]:
                 confidence = band
             runtime.stream_writer(
                 dict(type="retrieval_quality", **decision, probe=s["probe"], count=len(rows))
@@ -220,7 +232,6 @@ async def merge(s: Turn, runtime: Runtime[Services]):
     strict = s["strict"]
     if s["probe"] and not added and not unavailable:
         # Low-score general query. A mandatory/forced lookup never takes this path.
-        strict = False
         agent.stop = "outside_kb"
         messages[-1]["content"] = (
             "本地库没有相关资料。仅可回答通用知识，禁止声称已核实内部事实或编造引用。"

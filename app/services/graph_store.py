@@ -13,8 +13,8 @@ from langgraph.checkpoint.base import (
     get_checkpoint_id,
     get_checkpoint_metadata,
 )
-from sqlalchemy import Column, Integer, LargeBinary, String, delete, insert, select
-from sqlalchemy.dialects.mysql import LONGBLOB
+from sqlalchemy import Column, Integer, LargeBinary, String, Text, delete, insert, select
+from sqlalchemy.dialects.mysql import LONGBLOB, LONGTEXT
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 
@@ -37,8 +37,8 @@ graph_writes = table(
     pk("cid"),
     pk("task"),
     Column("idx", Integer, primary_key=True, autoincrement=False),
-    # path 参与复合主键，MySQL 不允许 TEXT/BLOB 进主键，须用定长字符串。
-    Column("path", key),
+    # 仅用于恢复时排序，任务路径可能超过标识符的 128 字符限制。
+    Column("path", Text().with_variant(LONGTEXT(collation="utf8mb4_bin"), "mysql")),
     Column("channel", key),
     Column("codec", String(32)),
     Column("payload", blob),
