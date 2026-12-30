@@ -37,7 +37,8 @@ graph_writes = table(
     pk("cid"),
     pk("task"),
     Column("idx", Integer, primary_key=True, autoincrement=False),
-    Column("path", body),
+    # path 参与复合主键，MySQL 不允许 TEXT/BLOB 进主键，须用定长字符串。
+    Column("path", key),
     Column("channel", key),
     Column("codec", String(32)),
     Column("payload", blob),

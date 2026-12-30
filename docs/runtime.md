@@ -2,7 +2,7 @@
 
 ## LangGraph 执行与升级
 
-安装 requirements.txt 中的 LangGraph 1.3.6 和 langgraph-checkpoint 4.4.2。首次启动自动创建 graph_checkpoints 和 graph_writes 两张表。**升级前先完成旧版未结束的问答**。历史消息和 SSE 记录可以继续读取。当前执行配置版本为 `langgraph-v3`，早期手写循环、v1 和 v2 的未完成任务无法跨版本恢复，请求 resume 会返回 409，需重新提问。
+安装 requirements.txt 中的 LangGraph 1.3.6 和 langgraph-checkpoint 4.4.2。首次启动自动创建 graph_checkpoints 和 graph_writes 两张表。**升级前先完成旧版未结束的问答**。历史消息和 SSE 记录可以继续读取。当前执行配置版本为 `langgraph-v5-governance`，早期手写循环及旧版执行图的未完成任务无法跨版本恢复，请求 resume 会返回 409，需重新提问。
 
 - [StateGraph](../app/agent/loop.py) 为每个 run 分配独立线程。节点用 Runtime.context 获取模型、原图和会话工具，图状态保存解析后的文本、计划、证据和输出。原图仍保存在任务输入和会话归档。
 - [执行图](../app/agent/flow.py) 将来源策略、指定检索、模型决策、证据判断和结束检查拆开。视觉节点可以单独直答。custom 流传递增量和业务事件，values 用于读取已完成节点的状态。接口汇总用量，透传图的业务事件。
